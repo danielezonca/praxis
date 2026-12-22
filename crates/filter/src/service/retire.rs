@@ -29,7 +29,8 @@ use tracing::warn;
 
 use super::{
     factory::{ErasedService, ErasedStopFn},
-    registry::{OverlapTracker, RegistryState},
+    health::ServiceReason,
+    registry::{OverlapTracker, RegistryState, ServiceMetricEvent, ServiceMetricObserver},
     stop::{StopContext, StopError, StopOutcome},
 };
 
@@ -100,13 +101,20 @@ pub(crate) async fn retire_instance(
 /// so an immediately following prepare already sees the overlap; this
 /// releases the counter once the retirement concludes and moves timed-out or
 /// cancelled instances to `abandoned_instances`, which blocks later reloads
-/// through `max_abandoned_instances`.
+/// through `max_abandoned_instances`. When `observer` is installed, the
+/// concluded outcome is reported as one secret-free
+/// [`ServiceMetricEvent::Stopped`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the retirement task carries everything teardown accounts for"
+)]
 pub(crate) async fn retire_with_accounting(
     name: String,
     instance: Arc<ErasedService>,
     policy: ServicePolicy,
     tracker: Arc<OverlapTracker>,
     outer_ceiling: Option<Instant>,
+    observer: Option<ServiceMetricObserver>,
 ) {
     let outcome = retire_instance(&instance, policy, outer_ceiling).await;
     tracker.draining_instances.fetch_sub(1, Ordering::SeqCst);
@@ -120,6 +128,41 @@ pub(crate) async fn retire_with_accounting(
             warn!(service = %name, "service stop abandoned: leases or stop budget exhausted");
             tracker.abandoned_instances.fetch_add(1, Ordering::SeqCst);
         },
+    }
+    if let Some(observer) = observer.as_ref() {
+        let (outcome, reason) = stop_tokens(outcome);
+        observer(&ServiceMetricEvent::Stopped {
+            service: &name,
+            outcome,
+            reason,
+        });
+        observer(&ServiceMetricEvent::Overlap {
+            service: &name,
+            draining: tracker.draining_instances.load(Ordering::SeqCst),
+            abandoned: tracker.abandoned_instances.load(Ordering::SeqCst),
+        });
+    }
+}
+
+/// The fixed metric tokens for a stop outcome and its reason; `"none"`
+/// unless the stop failed, in which case the secret-free `snake_case`
+/// reason token (crate-internal).
+fn stop_tokens(outcome: StopOutcome) -> (&'static str, &'static str) {
+    match outcome {
+        StopOutcome::Stopped => ("stopped", "none"),
+        StopOutcome::Failed(reason) => ("failed", reason_token(reason)),
+        StopOutcome::TimedOut { .. } => ("timed_out", "none"),
+        StopOutcome::Cancelled => ("cancelled", "none"),
+    }
+}
+
+/// The `snake_case` metric token for a stop failure reason (crate-internal).
+fn reason_token(reason: ServiceReason) -> &'static str {
+    match reason {
+        ServiceReason::BackendUnreachable => "backend_unreachable",
+        ServiceReason::CredentialsRejected => "credentials_rejected",
+        ServiceReason::ShuttingDown => "shutting_down",
+        _ => "other",
     }
 }
 
