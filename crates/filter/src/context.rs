@@ -19,6 +19,8 @@ use praxis_core::{
 };
 use praxis_tls::TlsPeerIdentity;
 
+#[cfg(feature = "dynamic-upstreams")]
+use crate::dynamic_upstream::{DynamicUpstreamSnapshot, pin_dynamic_snapshot};
 #[cfg(feature = "bound-upstream-request-body")]
 use crate::extensions::BoundRequestBodyRewrite;
 use crate::{
@@ -717,6 +719,36 @@ impl HttpFilterContext<'_> {
         self.cluster.as_deref()
     }
 
+    /// The host-supplied dynamic upstream snapshot for this request, if present.
+    ///
+    /// This is a read-only view. A filter that will resolve clusters from the
+    /// snapshot must call [`Self::pin_dynamic_upstream_snapshot`] so the request
+    /// is held to one generation for its entire lifetime.
+    #[cfg(feature = "dynamic-upstreams")]
+    #[must_use]
+    pub fn dynamic_upstream_snapshot(&self) -> Option<&DynamicUpstreamSnapshot> {
+        self.extensions
+            .get::<DynamicUpstreamSnapshot>()
+            .or_else(|| self.extensions.get::<Arc<DynamicUpstreamSnapshot>>().map(Arc::as_ref))
+    }
+
+    /// Pin and return the request's dynamic upstream snapshot.
+    ///
+    /// The first successful call records the exact immutable snapshot and its
+    /// generation. Later calls succeed only while the extension still contains
+    /// that same snapshot; replacing it, removing it, or supplying a second
+    /// conflicting extension fails closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError`] when no snapshot is present, when both supported
+    /// extension forms disagree, or when the request is already pinned to a
+    /// different snapshot generation.
+    #[cfg(feature = "dynamic-upstreams")]
+    pub fn pin_dynamic_upstream_snapshot(&mut self) -> Result<DynamicUpstreamSnapshot, FilterError> {
+        Ok(pin_dynamic_snapshot(&mut self.extensions)?)
+    }
+
     /// Upstream peer address, if selected.
     pub fn upstream_addr(&self) -> Option<&str> {
         self.upstream.as_ref().map(|u| &*u.address)
@@ -961,9 +993,19 @@ impl HttpFilterContext<'_> {
         cluster: Arc<str>,
         catalog: &ClusterApplicationCatalog,
     ) -> Result<(), BindingFrozen> {
-        let (protocol, provider) = catalog
-            .lookup(&cluster)
-            .map_or((None, None), |meta| (meta.protocol_arc(), meta.provider_arc()));
+        #[cfg(feature = "dynamic-upstreams")]
+        let dynamic = crate::dynamic_upstream::dynamic_cluster_metadata(&self.extensions, &cluster);
+        #[cfg(feature = "dynamic-upstreams")]
+        crate::dynamic_upstream::pin_snapshot_for_dynamic_use(&mut self.extensions);
+        #[cfg(not(feature = "dynamic-upstreams"))]
+        let dynamic = None;
+        let (protocol, provider) = dynamic
+            .or_else(|| {
+                catalog
+                    .lookup(&cluster)
+                    .map(|meta| (meta.protocol_arc(), meta.provider_arc()))
+            })
+            .unwrap_or((None, None));
         self.publish_bound_upstream(cluster, protocol, provider)
     }
 

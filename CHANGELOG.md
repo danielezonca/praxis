@@ -19,6 +19,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- The opt-in `dynamic-upstreams` feature adds an immutable,
+  generation-tagged `DynamicUpstreamSnapshot` that a host can publish through
+  `RequestExtensions`. A `load_balancer` with `cluster_source:
+  dynamic_snapshot` resolves opaque cluster IDs only from that snapshot, never
+  from static `clusters:` as a fallback. The first dynamic consumer pins one
+  snapshot generation for the request; a missing, replaced, or conflicting
+  snapshot fails closed. Dynamic entries are validated like static clusters,
+  seal the upstream authority to the snapshot, and keep `endpoint_selector`
+  from overriding the selected endpoint.
+
 - `AuthenticatedIdentity::from_trusted_parts` lets downstream filters publish
   an identity whose principal they have already authenticated. The constructor
   rejects an empty subject and keeps the identity fields read-only; it does not

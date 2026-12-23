@@ -15,6 +15,10 @@
 use std::sync::OnceLock;
 use std::{fmt, sync::Arc};
 
+#[cfg(all(feature = "dynamic-upstreams", feature = "upstream-binding"))]
+use crate::dynamic_upstream::PinnedDynamicUpstreamSnapshot;
+#[cfg(feature = "dynamic-upstreams")]
+use crate::dynamic_upstream::{DynamicUpstreamError, current_dynamic_snapshot, pin_snapshot_value};
 #[cfg(feature = "upstream-binding")]
 use crate::pipeline::catalog::ClusterApplicationCatalog;
 use crate::{context::HttpFilterContext, extensions::RequestExtensions};
@@ -65,6 +69,14 @@ pub struct RouteDecision {
     /// Whether the cluster needs a credential, and which one.
     credential: CredentialRequirement,
 
+    /// Generation of the dynamic snapshot the choice was made from.
+    ///
+    /// `None` for a static cluster, or when no dynamic snapshot was present
+    /// at publication. A dynamic load balancer requires `Some` and verifies
+    /// it against the request's pinned snapshot.
+    #[cfg(feature = "dynamic-upstreams")]
+    dynamic_snapshot_generation: Option<u64>,
+
     /// The revision of the routing overlay the choice came from.
     overlay_revision: Option<Arc<str>>,
 
@@ -89,6 +101,8 @@ impl RouteDecision {
             candidate: label("candidate", candidate)?,
             cluster: label("cluster", cluster)?,
             credential,
+            #[cfg(feature = "dynamic-upstreams")]
+            dynamic_snapshot_generation: None,
             overlay_revision: None,
             router: label("router", router)?,
         })
@@ -110,6 +124,17 @@ impl RouteDecision {
     #[must_use]
     pub fn credential(&self) -> &CredentialRequirement {
         &self.credential
+    }
+
+    /// Generation of the dynamic upstream snapshot the choice came from.
+    ///
+    /// `None` for a static cluster, or when no dynamic snapshot was present
+    /// at publication. A dynamic load balancer fails closed unless this is
+    /// `Some` and equals its request-pinned snapshot generation.
+    #[cfg(feature = "dynamic-upstreams")]
+    #[must_use]
+    pub fn dynamic_snapshot_generation(&self) -> Option<u64> {
+        self.dynamic_snapshot_generation
     }
 
     /// The revision of the routing overlay the choice came from, if any.
@@ -293,25 +318,32 @@ impl RouteDecisionPublisher {
         not(feature = "upstream-binding"),
         expect(clippy::unused_self, reason = "the handle holds state only when it can bind")
     )]
-    pub fn publish(&self, ctx: &mut HttpFilterContext<'_>, decision: RouteDecision) -> Result<(), RouteDecisionError> {
+    #[cfg_attr(
+        not(feature = "dynamic-upstreams"),
+        expect(unused_mut, reason = "the generation field exists only with dynamic-upstreams")
+    )]
+    pub fn publish(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        mut decision: RouteDecision,
+    ) -> Result<(), RouteDecisionError> {
         if let Some(existing) = ctx.route_decision() {
             return Err(RouteDecisionError::AlreadyPublished {
                 router: Arc::clone(&existing.router),
             });
         }
+        #[cfg(feature = "dynamic-upstreams")]
+        let dynamic = prepare_dynamic_publication(ctx, decision.cluster())?;
+        #[cfg(feature = "dynamic-upstreams")]
+        {
+            decision.dynamic_snapshot_generation = dynamic.as_ref().and_then(|publication| publication.generation);
+        }
         #[cfg(feature = "upstream-binding")]
         let binds = if let Some(catalog) = self.catalog.get() {
-            if let Some(bound) = ctx.bound_cluster().filter(|bound| *bound != decision.cluster()) {
-                return Err(RouteDecisionError::BindingConflict {
-                    attempted: Arc::clone(&decision.cluster),
-                    bound: Arc::from(bound),
-                });
-            }
-            ctx.bind_upstream(Arc::clone(&decision.cluster), catalog)
-                .map_err(|frozen| RouteDecisionError::BindingConflict {
-                    attempted: frozen.attempted,
-                    bound: frozen.frozen,
-                })?;
+            #[cfg(feature = "dynamic-upstreams")]
+            bind_decision_upstream(ctx, &decision.cluster, catalog, dynamic.as_ref())?;
+            #[cfg(not(feature = "dynamic-upstreams"))]
+            bind_decision_upstream(ctx, &decision.cluster, catalog)?;
             true
         } else {
             false
@@ -335,6 +367,93 @@ impl RouteDecisionPublisher {
         if self.catalog.set(catalog).is_err() {
             tracing::debug!("upstream binding was already enabled for this route decision publisher");
         }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Dynamic Snapshot Publication
+// -----------------------------------------------------------------------------
+
+/// Bind the decision's cluster, rolling back a newly installed dynamic pin
+/// when the binding fails.
+#[cfg(feature = "upstream-binding")]
+fn bind_decision_upstream(
+    ctx: &mut HttpFilterContext<'_>,
+    cluster: &Arc<str>,
+    catalog: &Arc<ClusterApplicationCatalog>,
+    #[cfg(feature = "dynamic-upstreams")] dynamic: Option<&DynamicPublication>,
+) -> Result<(), RouteDecisionError> {
+    if let Some(bound) = ctx
+        .bound_cluster()
+        .map(Arc::<str>::from)
+        .filter(|bound| bound.as_ref() != cluster.as_ref())
+    {
+        #[cfg(feature = "dynamic-upstreams")]
+        rollback_dynamic_publication(ctx, dynamic);
+        return Err(RouteDecisionError::BindingConflict {
+            attempted: Arc::clone(cluster),
+            bound,
+        });
+    }
+    if let Err(frozen) = ctx.bind_upstream(Arc::clone(cluster), catalog) {
+        #[cfg(feature = "dynamic-upstreams")]
+        rollback_dynamic_publication(ctx, dynamic);
+        return Err(RouteDecisionError::BindingConflict {
+            attempted: frozen.attempted,
+            bound: frozen.frozen,
+        });
+    }
+    Ok(())
+}
+
+/// The request pin this publication established, for rollback on failure.
+#[cfg(feature = "dynamic-upstreams")]
+struct DynamicPublication {
+    /// Generation to record on the decision, when the cluster is dynamic.
+    generation: Option<u64>,
+
+    /// Whether this publication installed the request's pin.
+    #[cfg(feature = "upstream-binding")]
+    pin_was_new: bool,
+}
+
+/// Pin the current dynamic snapshot, if one is present, for this publication.
+///
+/// A publication that fails after this point rolls back only a pin it
+/// installed itself. An existing pin from an earlier dynamic consumer is
+/// left untouched.
+#[cfg(feature = "dynamic-upstreams")]
+fn prepare_dynamic_publication(
+    ctx: &mut HttpFilterContext<'_>,
+    cluster: &str,
+) -> Result<Option<DynamicPublication>, RouteDecisionError> {
+    let Some(snapshot) = current_dynamic_snapshot(&ctx.extensions).map_err(|error| dynamic_snapshot_error(&error))?
+    else {
+        return Ok(None);
+    };
+    #[cfg(feature = "upstream-binding")]
+    let pin_was_new = ctx.extensions.get::<PinnedDynamicUpstreamSnapshot>().is_none();
+    let pinned = pin_snapshot_value(&mut ctx.extensions, snapshot).map_err(|error| dynamic_snapshot_error(&error))?;
+    Ok(Some(DynamicPublication {
+        generation: pinned.get(cluster).map(|_| pinned.generation()),
+        #[cfg(feature = "upstream-binding")]
+        pin_was_new,
+    }))
+}
+
+/// Undo a pin installed by a publication that then failed.
+#[cfg(all(feature = "dynamic-upstreams", feature = "upstream-binding"))]
+fn rollback_dynamic_publication(ctx: &mut HttpFilterContext<'_>, publication: Option<&DynamicPublication>) {
+    if publication.is_some_and(|publication| publication.pin_was_new) {
+        drop(ctx.extensions.remove::<PinnedDynamicUpstreamSnapshot>());
+    }
+}
+
+/// Map a snapshot pinning failure to the route-decision error contract.
+#[cfg(feature = "dynamic-upstreams")]
+fn dynamic_snapshot_error(error: &DynamicUpstreamError) -> RouteDecisionError {
+    RouteDecisionError::DynamicSnapshot {
+        reason: error.to_string(),
     }
 }
 
@@ -435,6 +554,14 @@ pub enum RouteDecisionError {
         /// The refused field. Its value is left out, since it may be a
         /// mispasted secret.
         field: &'static str,
+    },
+
+    /// The request's dynamic upstream snapshot could not be pinned.
+    #[cfg(feature = "dynamic-upstreams")]
+    #[error("dynamic upstream snapshot cannot serve this route decision: {reason}")]
+    DynamicSnapshot {
+        /// Why the snapshot pin failed.
+        reason: String,
     },
 }
 
@@ -755,5 +882,106 @@ mod tests {
         let publisher = RouteDecisionPublisher::new();
         publisher.enable_upstream_binding(Arc::new(ClusterApplicationCatalog::default()));
         publisher
+    }
+
+    #[cfg(feature = "dynamic-upstreams")]
+    fn dynamic_snapshot_for(
+        id: &str,
+        protocol: Option<&str>,
+        provider: Option<&str>,
+    ) -> crate::DynamicUpstreamSnapshot {
+        let cluster = praxis_core::config::Cluster {
+            http: praxis_core::config::ClusterHttpOptions {
+                application_protocol: protocol.map(Arc::from),
+                application_provider: provider.map(Arc::from),
+                ..praxis_core::config::ClusterHttpOptions::default()
+            },
+            ..praxis_core::config::Cluster::with_defaults(id, vec!["10.0.0.1:8080".into()])
+        };
+        crate::DynamicUpstreamSnapshot::new(5, [(id, cluster)]).unwrap()
+    }
+
+    #[cfg(feature = "dynamic-upstreams")]
+    #[test]
+    fn publication_records_the_dynamic_snapshot_generation() {
+        let request = make_request(Method::POST, "/");
+        let mut ctx = make_filter_context(&request);
+        ctx.extensions.insert(dynamic_snapshot_for("tenant/model", None, None));
+
+        RouteDecisionPublisher::new()
+            .publish(&mut ctx, required("tenant/model"))
+            .unwrap();
+
+        assert_eq!(
+            ctx.route_decision()
+                .and_then(RouteDecision::dynamic_snapshot_generation),
+            Some(5),
+            "the decision must name the snapshot generation it used"
+        );
+    }
+
+    #[cfg(feature = "dynamic-upstreams")]
+    #[test]
+    fn publication_without_a_dynamic_snapshot_records_no_generation() {
+        let request = make_request(Method::POST, "/");
+        let mut ctx = make_filter_context(&request);
+
+        RouteDecisionPublisher::new()
+            .publish(&mut ctx, required("tenant/model"))
+            .unwrap();
+
+        assert_eq!(
+            ctx.route_decision()
+                .and_then(RouteDecision::dynamic_snapshot_generation),
+            None,
+            "a missing snapshot must not be represented as generation zero"
+        );
+    }
+
+    #[cfg(all(feature = "dynamic-upstreams", feature = "upstream-binding"))]
+    #[test]
+    fn dynamic_binding_uses_snapshot_application_metadata() {
+        let request = make_request(Method::POST, "/");
+        let mut ctx = make_filter_context(&request);
+        ctx.extensions.insert(dynamic_snapshot_for(
+            "tenant/model",
+            Some("openai_chat"),
+            Some("openai"),
+        ));
+
+        binding_publisher().publish(&mut ctx, required("tenant/model")).unwrap();
+
+        assert_eq!(
+            ctx.bound_application_protocol(),
+            Some("openai_chat"),
+            "binding metadata must come from the dynamic snapshot"
+        );
+        assert_eq!(
+            ctx.bound_application_provider(),
+            Some("openai"),
+            "binding provider must come from the dynamic snapshot"
+        );
+    }
+
+    #[cfg(all(feature = "dynamic-upstreams", feature = "upstream-binding"))]
+    #[test]
+    fn failed_publication_rolls_back_a_new_dynamic_pin() {
+        let request = make_request(Method::POST, "/");
+        let mut ctx = make_filter_context(&request);
+        ctx.extensions.insert(dynamic_snapshot_for("tenant/model", None, None));
+        ctx.publish_bound_upstream(Arc::from("other"), None, None).unwrap();
+
+        let error = binding_publisher()
+            .publish(&mut ctx, required("tenant/model"))
+            .unwrap_err();
+
+        assert!(
+            matches!(error, RouteDecisionError::BindingConflict { .. }),
+            "the conflicting binding must refuse publication: {error}"
+        );
+        assert!(
+            ctx.extensions.get::<PinnedDynamicUpstreamSnapshot>().is_none(),
+            "a pin installed by the failed publication must be rolled back"
+        );
     }
 }

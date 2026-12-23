@@ -76,28 +76,125 @@ pub(in crate::config::validate) fn validate_clusters(
     clusters: &[crate::config::Cluster],
     insecure_options: &InsecureOptions,
 ) -> Result<(), ProxyError> {
+    validate_cluster_set(clusters, insecure_options, ClusterNameRule::Static)
+}
+
+/// Validate a set of clusters supplied by a dynamic-upstream snapshot.
+///
+/// Dynamic IDs are opaque routing keys, so they may contain characters a
+/// static `clusters:` name cannot (for example a `namespace/name` resource
+/// ID). They are still required to be non-empty, bounded, and free of control
+/// characters. All transport, endpoint, TLS, timeout, strategy, and metadata
+/// rules are identical to static cluster validation.
+///
+/// # Errors
+///
+/// Returns [`ProxyError::Config`] when any cluster or dynamic ID is invalid.
+#[cfg(feature = "dynamic-upstreams")]
+pub fn validate_dynamic_clusters(
+    clusters: &[crate::config::Cluster],
+    insecure_options: &InsecureOptions,
+) -> Result<(), ProxyError> {
+    validate_cluster_set(clusters, insecure_options, ClusterNameRule::Dynamic)
+}
+
+/// Which name syntax a cluster set is validated under.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ClusterNameRule {
+    /// A static `clusters:` name: `[A-Za-z0-9_-]+`.
+    Static,
+    /// An opaque dynamic snapshot ID: non-empty, bounded, no controls.
+    #[cfg(feature = "dynamic-upstreams")]
+    Dynamic,
+}
+
+/// Shared validation for static and dynamic cluster sets.
+fn validate_cluster_set(
+    clusters: &[crate::config::Cluster],
+    insecure_options: &InsecureOptions,
+    name_rule: ClusterNameRule,
+) -> Result<(), ProxyError> {
     crate::config::Cluster::validate_count(clusters.len())?;
     for cluster in clusters {
-        if cluster.name.is_empty() {
-            return Err(ProxyError::Config("cluster name must not be empty".into()));
+        validate_cluster_name(cluster, name_rule)?;
+        validate_cluster_entry(cluster, insecure_options)?;
+        #[cfg(feature = "dynamic-upstreams")]
+        if name_rule == ClusterNameRule::Dynamic {
+            validate_dynamic_cluster_capabilities(cluster)?;
         }
-        super::validate_name_chars(&cluster.name, "cluster")?;
-        cluster.validate_authority()?;
-        validate_base_path(cluster)?;
-        application::validate_application_metadata(cluster)?;
-        endpoints::validate_endpoints(cluster, insecure_options)?;
-        validate_endpoint_hosts(cluster)?;
-        tls::validate_tls_settings(cluster, insecure_options)?;
-        timeouts::validate_timeouts(cluster)?;
-        validate_cluster_max_connections(cluster)?;
-        load_balancer::validate_lb_strategy(cluster)?;
-        if let Some(hc) = &cluster.health_check {
-            health_check::validate_health_check(hc, &cluster.name)?;
-        }
-        validate_cluster_slow_start(cluster)?;
-        health_check::validate_probe_transport(cluster)?;
-        health_check::validate_health_check_ssrf(cluster, insecure_options)?;
-        health_check::warn_tls_http_probe_mismatch(cluster);
+    }
+    Ok(())
+}
+
+/// Validate the cluster name under the selected rule.
+fn validate_cluster_name(cluster: &crate::config::Cluster, name_rule: ClusterNameRule) -> Result<(), ProxyError> {
+    match name_rule {
+        ClusterNameRule::Static => {
+            if cluster.name.is_empty() {
+                return Err(ProxyError::Config("cluster name must not be empty".into()));
+            }
+            super::validate_name_chars(&cluster.name, "cluster")?;
+        },
+        #[cfg(feature = "dynamic-upstreams")]
+        ClusterNameRule::Dynamic => validate_dynamic_cluster_id(&cluster.name)?,
+    }
+    Ok(())
+}
+
+/// Validate everything about a cluster except its name syntax.
+fn validate_cluster_entry(
+    cluster: &crate::config::Cluster,
+    insecure_options: &InsecureOptions,
+) -> Result<(), ProxyError> {
+    cluster.validate_authority()?;
+    validate_base_path(cluster)?;
+    application::validate_application_metadata(cluster)?;
+    endpoints::validate_endpoints(cluster, insecure_options)?;
+    validate_endpoint_hosts(cluster)?;
+    tls::validate_tls_settings(cluster, insecure_options)?;
+    timeouts::validate_timeouts(cluster)?;
+    validate_cluster_max_connections(cluster)?;
+    load_balancer::validate_lb_strategy(cluster)?;
+    if let Some(hc) = &cluster.health_check {
+        health_check::validate_health_check(hc, &cluster.name)?;
+    }
+    validate_cluster_slow_start(cluster)?;
+    health_check::validate_probe_transport(cluster)?;
+    health_check::validate_health_check_ssrf(cluster, insecure_options)?;
+    health_check::warn_tls_http_probe_mismatch(cluster);
+    Ok(())
+}
+
+/// Longest opaque dynamic cluster ID accepted in a snapshot.
+#[cfg(feature = "dynamic-upstreams")]
+const MAX_DYNAMIC_CLUSTER_ID_BYTES: usize = 1_024;
+
+/// Reject empty, overlong, or control-bearing dynamic cluster IDs.
+#[cfg(feature = "dynamic-upstreams")]
+fn validate_dynamic_cluster_id(name: &str) -> Result<(), ProxyError> {
+    let valid = !name.is_empty() && name.len() <= MAX_DYNAMIC_CLUSTER_ID_BYTES && !name.chars().any(char::is_control);
+    valid.then_some(()).ok_or_else(|| {
+        ProxyError::Config(
+            "dynamic cluster id must be non-empty, at most 1024 bytes, and contain no control characters".into(),
+        )
+    })
+}
+
+/// Reject cluster capabilities that need the static config/health runtime.
+#[cfg(feature = "dynamic-upstreams")]
+fn validate_dynamic_cluster_capabilities(cluster: &crate::config::Cluster) -> Result<(), ProxyError> {
+    if cluster.health_check.is_some() {
+        return Err(ProxyError::Config(format!(
+            "dynamic cluster '{}': health_check requires the static config runtime and is not supported in a snapshot",
+            cluster.name
+        )));
+    }
+    #[cfg(feature = "slow-start")]
+    if cluster.slow_start.is_some() {
+        return Err(ProxyError::Config(format!(
+            "dynamic cluster '{}': slow_start requires the static config runtime and is not supported in a snapshot",
+            cluster.name
+        )));
     }
     Ok(())
 }

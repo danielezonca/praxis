@@ -12,6 +12,8 @@ use praxis_core::{
 };
 use serde::Deserialize;
 
+#[cfg(feature = "dynamic-upstreams")]
+use crate::dynamic_upstream::ensure_endpoint_not_sealed;
 use crate::{
     FilterAction, FilterError, Rejection,
     context::PendingHeaderResult,
@@ -398,6 +400,9 @@ impl HttpFilter for EndpointSelectorFilter {
     }
 
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        #[cfg(feature = "dynamic-upstreams")]
+        ensure_endpoint_not_sealed(&ctx.extensions)?;
+
         let resolved = self.resolve_endpoint(ctx);
 
         if self.strip_header {

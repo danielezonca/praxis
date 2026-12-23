@@ -214,11 +214,14 @@ pub(in crate::http) async fn prepare_attempt(ctx: &mut PingoraRequestCtx) -> Res
         ctx.reselect_on_retry = false;
         let prior_sni = ctx.prior_attempt_sni.take();
         if let Some(reselector) = ctx.endpoint_reselector.clone() {
-            let health = ctx
-                .pinned_pipeline
-                .as_ref()
-                .and_then(|p| p.health_registry())
-                .and_then(|reg| ctx.cluster.as_deref().and_then(|c| reg.get(c)));
+            let health = if reselector.uses_cluster_health() {
+                ctx.pinned_pipeline
+                    .as_ref()
+                    .and_then(|p| p.health_registry())
+                    .and_then(|reg| ctx.cluster.as_deref().and_then(|c| reg.get(c)))
+            } else {
+                None
+            };
             if let Some(addr) = reselector.select_address(health, &ctx.attempted_endpoints) {
                 debug!(upstream = %addr, "selected alternate host for retry");
                 if !ctx.attempted_endpoints.iter().any(|e| e.as_ref() == addr.as_ref()) {

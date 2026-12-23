@@ -18,6 +18,8 @@ mod listener;
 mod rules;
 
 pub use cluster::is_ssrf_sensitive;
+#[cfg(feature = "dynamic-upstreams")]
+pub use cluster::validate_dynamic_clusters;
 pub use filter_chain::{TERMINAL_FILTERS, validate_chain_entries_cardinality, validate_chain_entries_conditions};
 pub use inline_clusters::{
     ClusterDeclarations, resolve_chain_entries_references, validate_chain_entries_inline_clusters,

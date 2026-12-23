@@ -85,6 +85,9 @@ bandwidth = []
 # experimental. Without it those config forms are rejected at load time and
 # the router never touches request extensions.
 upstream-binding = ["praxis-core/upstream-binding"]
+# Immutable, generation-tagged dynamic upstream snapshots supplied by the
+# host through request extensions. Off by default; experimental.
+dynamic-upstreams = ["praxis-core/dynamic-upstreams"]
 # The `iterative_request_router` filter (framework-level multi-sub-request
 # loop). Off by default; experimental. Carries no extra dependencies. Its
 # steps dispatch from the logical binding, so it pulls in `upstream-binding`.

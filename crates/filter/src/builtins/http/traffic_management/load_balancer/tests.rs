@@ -2299,3 +2299,403 @@ clusters:
         "the error names the missing feature instead of failing at request time: {error}"
     );
 }
+
+// -----------------------------------------------------------------------------
+// Dynamic Upstream Snapshot Tests
+// -----------------------------------------------------------------------------
+
+#[cfg(feature = "dynamic-upstreams")]
+fn dynamic_lb(static_clusters: &str) -> Box<dyn crate::HttpFilter> {
+    let yaml = if static_clusters.is_empty() {
+        "cluster_source: dynamic_snapshot\nclusters: []".to_owned()
+    } else {
+        format!("cluster_source: dynamic_snapshot\nclusters:\n{static_clusters}")
+    };
+    let config: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+    LoadBalancerFilter::from_config(&config).unwrap()
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+fn dynamic_snapshot(generation: u64, id: &str, endpoints: &[&str]) -> crate::DynamicUpstreamSnapshot {
+    let cluster = Cluster::with_defaults(id, endpoints.iter().map(|endpoint| (*endpoint).into()).collect());
+    crate::DynamicUpstreamSnapshot::new(generation, [(id, cluster)]).unwrap()
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[tokio::test]
+async fn dynamic_create_update_delete_are_observed_by_new_requests() {
+    let lb = dynamic_lb("");
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+
+    let mut created = crate::test_utils::make_filter_context(&req);
+    created.cluster = Some(Arc::from("tenant/model"));
+    created
+        .extensions
+        .insert(dynamic_snapshot(1, "tenant/model", &["10.0.0.1:8080"]));
+    drop(lb.on_request(&mut created).await.unwrap());
+    assert_eq!(
+        created.upstream.as_ref().map(|upstream| upstream.address.as_ref()),
+        Some("10.0.0.1:8080"),
+        "a newly created dynamic cluster must route on the next request"
+    );
+
+    let mut updated = crate::test_utils::make_filter_context(&req);
+    updated.cluster = Some(Arc::from("tenant/model"));
+    updated
+        .extensions
+        .insert(dynamic_snapshot(2, "tenant/model", &["10.0.0.2:8080"]));
+    drop(lb.on_request(&mut updated).await.unwrap());
+    assert_eq!(
+        updated.upstream.as_ref().map(|upstream| upstream.address.as_ref()),
+        Some("10.0.0.2:8080"),
+        "an updated dynamic cluster must use the new generation's endpoints"
+    );
+
+    let mut deleted = crate::test_utils::make_filter_context(&req);
+    deleted.cluster = Some(Arc::from("tenant/model"));
+    deleted
+        .extensions
+        .insert(crate::DynamicUpstreamSnapshot::new(3, std::iter::empty::<Cluster>()).unwrap());
+    let error = lb.on_request(&mut deleted).await.unwrap_err();
+    assert!(
+        error.to_string().contains("unknown dynamic cluster 'tenant/model'"),
+        "a deleted dynamic cluster must fail closed: {error}"
+    );
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[tokio::test]
+async fn unknown_dynamic_id_has_no_static_fallback() {
+    let lb = dynamic_lb("  - name: tenant/model\n    endpoints: [\"10.0.0.9:8080\"]\n");
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.cluster = Some(Arc::from("tenant/model"));
+    ctx.extensions
+        .insert(dynamic_snapshot(1, "tenant/other", &["10.0.0.1:8080"]));
+
+    let error = lb.on_request(&mut ctx).await.unwrap_err();
+
+    assert!(
+        error.to_string().contains("unknown dynamic cluster 'tenant/model'"),
+        "the static cluster with the same ID must not serve the request: {error}"
+    );
+    assert!(ctx.upstream.is_none(), "a failed dynamic lookup must select nothing");
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[tokio::test]
+async fn dynamic_source_prefers_snapshot_over_same_named_static_cluster() {
+    let lb = dynamic_lb("  - name: model\n    endpoints: [\"10.0.0.9:8080\"]\n");
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.cluster = Some(Arc::from("model"));
+    ctx.extensions.insert(dynamic_snapshot(1, "model", &["10.0.0.1:8080"]));
+
+    drop(lb.on_request(&mut ctx).await.unwrap());
+
+    assert_eq!(
+        ctx.upstream.as_ref().map(|upstream| upstream.address.as_ref()),
+        Some("10.0.0.1:8080"),
+        "the dynamic entry must win over the static map"
+    );
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[tokio::test]
+async fn static_source_ignores_dynamic_snapshot() {
+    let lb = LoadBalancerFilter::new(&[test_cluster("web", &["127.0.0.1:8080"])]);
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.cluster = Some(Arc::from("web"));
+    ctx.extensions.insert(dynamic_snapshot(9, "web", &["10.0.0.1:9999"]));
+
+    drop(lb.on_request(&mut ctx).await.unwrap());
+
+    assert_eq!(
+        ctx.upstream.as_ref().map(|upstream| upstream.address.as_ref()),
+        Some("127.0.0.1:8080"),
+        "ordinary static load balancing must keep using its configured endpoints"
+    );
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[tokio::test]
+async fn missing_dynamic_snapshot_fails_closed() {
+    let lb = dynamic_lb("");
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.cluster = Some(Arc::from("tenant/model"));
+
+    let error = lb.on_request(&mut ctx).await.unwrap_err();
+
+    assert!(
+        error.to_string().contains("no dynamic upstream snapshot"),
+        "a missing snapshot must fail closed: {error}"
+    );
+    assert!(ctx.upstream.is_none(), "a missing snapshot must select nothing");
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[tokio::test]
+async fn request_pin_rejects_a_new_snapshot_generation_mid_request() {
+    let lb = dynamic_lb("");
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.cluster = Some(Arc::from("tenant/model"));
+    ctx.extensions
+        .insert(dynamic_snapshot(1, "tenant/model", &["10.0.0.1:8080"]));
+    drop(lb.on_request(&mut ctx).await.unwrap());
+
+    ctx.extensions
+        .insert(dynamic_snapshot(2, "tenant/model", &["10.0.0.2:8080"]));
+    ctx.upstream = None;
+    let error = lb.on_request(&mut ctx).await.unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("pinned to dynamic upstream snapshot generation 1"),
+        "a second generation must not join the same request: {error}"
+    );
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[tokio::test]
+async fn preset_upstream_cannot_override_dynamic_destination() {
+    let lb = dynamic_lb("");
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.cluster = Some(Arc::from("tenant/model"));
+    ctx.extensions
+        .insert(dynamic_snapshot(1, "tenant/model", &["10.0.0.1:8080"]));
+    ctx.upstream = Some(preset_upstream("10.0.0.99:8080"));
+
+    let error = lb.on_request(&mut ctx).await.unwrap_err();
+
+    assert!(
+        error.to_string().contains("preselected upstream cannot override"),
+        "a filter-provided endpoint must not replace the sealed dynamic destination: {error}"
+    );
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[tokio::test]
+async fn dynamic_authority_does_not_follow_client_host() {
+    let lb = dynamic_lb("");
+    let mut req = crate::test_utils::make_request(http::Method::GET, "/");
+    req.headers
+        .insert(http::header::HOST, http::HeaderValue::from_static("client.example"));
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.cluster = Some(Arc::from("tenant/model"));
+    ctx.extensions
+        .insert(dynamic_snapshot(1, "tenant/model", &["10.0.0.1:8080"]));
+
+    drop(lb.on_request(&mut ctx).await.unwrap());
+
+    let authority = ctx
+        .upstream
+        .as_ref()
+        .and_then(|upstream| upstream.authority.as_ref())
+        .expect("dynamic selection must seal the upstream authority");
+    assert_eq!(
+        authority.to_str().unwrap(),
+        "10.0.0.1:8080",
+        "the upstream Host must come from the snapshot endpoint, not the client Host"
+    );
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[tokio::test]
+async fn route_decision_records_and_enforces_snapshot_generation() {
+    use crate::{CredentialRequirement, RouteDecision, RouteDecisionPublisher};
+
+    let lb = dynamic_lb("");
+    let req = crate::test_utils::make_request(http::Method::POST, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.extensions
+        .insert(dynamic_snapshot(5, "tenant/model", &["10.0.0.1:8080"]));
+    let decision = RouteDecision::new(
+        "test_router",
+        "tenant/model",
+        "candidate",
+        CredentialRequirement::NotRequired,
+    )
+    .unwrap();
+
+    RouteDecisionPublisher::new().publish(&mut ctx, decision).unwrap();
+    assert_eq!(
+        ctx.route_decision()
+            .and_then(RouteDecision::dynamic_snapshot_generation),
+        Some(5),
+        "the publisher must record the snapshot generation it routed from"
+    );
+
+    drop(lb.on_request(&mut ctx).await.unwrap());
+    assert_eq!(
+        ctx.upstream.as_ref().map(|upstream| upstream.address.as_ref()),
+        Some("10.0.0.1:8080"),
+        "the load balancer must use the same generation as the decision"
+    );
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[tokio::test]
+async fn route_decision_without_snapshot_blocks_a_later_dynamic_snapshot() {
+    use crate::{CredentialRequirement, RouteDecision, RouteDecisionPublisher};
+
+    let lb = dynamic_lb("");
+    let req = crate::test_utils::make_request(http::Method::POST, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    let decision = RouteDecision::new(
+        "test_router",
+        "tenant/model",
+        "candidate",
+        CredentialRequirement::NotRequired,
+    )
+    .unwrap();
+    RouteDecisionPublisher::new().publish(&mut ctx, decision).unwrap();
+    assert_eq!(
+        ctx.route_decision()
+            .and_then(RouteDecision::dynamic_snapshot_generation),
+        None,
+        "a publication without a snapshot must not invent a generation"
+    );
+
+    ctx.extensions
+        .insert(dynamic_snapshot(1, "tenant/model", &["10.0.0.1:8080"]));
+    let error = lb.on_request(&mut ctx).await.unwrap_err();
+
+    assert!(
+        error.to_string().contains("routed without a dynamic snapshot"),
+        "a snapshot appearing after routing must not be used: {error}"
+    );
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[tokio::test]
+async fn endpoint_selector_cannot_override_a_sealed_dynamic_endpoint() {
+    use crate::{EndpointSelectorFilter, context::TrustedHeaderMutation};
+
+    let lb = dynamic_lb("");
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.cluster = Some(Arc::from("tenant/model"));
+    ctx.extensions
+        .insert(dynamic_snapshot(1, "tenant/model", &["10.0.0.1:8080"]));
+    drop(lb.on_request(&mut ctx).await.unwrap());
+
+    let selector =
+        EndpointSelectorFilter::from_config(&serde_yaml::from_str("source_header: x-destination").unwrap()).unwrap();
+    ctx.pre_read_mutations.push(TrustedHeaderMutation::Add(
+        "x-destination".parse().unwrap(),
+        "10.0.0.99:8080".to_owned(),
+    ));
+    let error = selector.on_request(&mut ctx).await.unwrap_err();
+
+    assert!(
+        error.to_string().contains("sealed to dynamic cluster 'tenant/model'"),
+        "a later header-driven endpoint must not override the sealed destination: {error}"
+    );
+    assert_eq!(
+        ctx.upstream.as_ref().map(|upstream| upstream.address.as_ref()),
+        Some("10.0.0.1:8080"),
+        "the sealed load-balancer endpoint must remain in place"
+    );
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[tokio::test]
+async fn dynamic_reselector_does_not_use_static_health() {
+    let lb = dynamic_lb("");
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.cluster = Some(Arc::from("tenant/model"));
+    ctx.extensions
+        .insert(dynamic_snapshot(1, "tenant/model", &["10.0.0.1:8080"]));
+    drop(lb.on_request(&mut ctx).await.unwrap());
+
+    let reselector = ctx.endpoint_reselector.as_ref().expect("reselector set");
+
+    assert!(
+        !reselector.uses_cluster_health(),
+        "dynamic retries must not read health for a static cluster with the same name"
+    );
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[tokio::test]
+async fn static_reselector_keeps_using_cluster_health() {
+    let lb = LoadBalancerFilter::new(&[test_cluster("web", &["127.0.0.1:8080"])]);
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.cluster = Some(Arc::from("web"));
+    drop(lb.on_request(&mut ctx).await.unwrap());
+
+    let reselector = ctx.endpoint_reselector.as_ref().expect("reselector set");
+
+    assert!(
+        reselector.uses_cluster_health(),
+        "static retries must keep the existing health-aware behavior"
+    );
+}
+#[cfg(feature = "dynamic-upstreams")]
+#[tokio::test]
+async fn dynamic_tls_sni_comes_from_the_snapshot() {
+    let cluster = Cluster {
+        tls: Some(praxis_core::config::ClusterTls {
+            sni: Some("api.example.com".to_owned()),
+            ..praxis_core::config::ClusterTls::default()
+        }),
+        ..Cluster::with_defaults("tenant/model", vec!["10.0.0.1:443".into()])
+    };
+    let snapshot = crate::DynamicUpstreamSnapshot::new(1, [("tenant/model", cluster)]).unwrap();
+    let lb = dynamic_lb("");
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.cluster = Some(Arc::from("tenant/model"));
+    ctx.extensions.insert(snapshot);
+
+    drop(lb.on_request(&mut ctx).await.unwrap());
+
+    let tls = ctx
+        .upstream
+        .as_ref()
+        .and_then(|upstream| upstream.tls.as_ref())
+        .expect("dynamic TLS must be applied");
+    assert_eq!(
+        tls.sni(),
+        Some("api.example.com"),
+        "the TLS server name must come from the snapshot's validated TLS config"
+    );
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[tokio::test]
+async fn route_decision_generation_mismatch_fails_closed() {
+    use crate::{CredentialRequirement, RouteDecision, RouteDecisionPublisher};
+
+    let lb = dynamic_lb("");
+    let req = crate::test_utils::make_request(http::Method::POST, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.extensions
+        .insert(dynamic_snapshot(5, "tenant/model", &["10.0.0.1:8080"]));
+    let decision = RouteDecision::new(
+        "test_router",
+        "tenant/model",
+        "candidate",
+        CredentialRequirement::NotRequired,
+    )
+    .unwrap();
+    RouteDecisionPublisher::new().publish(&mut ctx, decision).unwrap();
+
+    ctx.extensions
+        .insert(dynamic_snapshot(6, "tenant/model", &["10.0.0.2:8080"]));
+    let error = lb.on_request(&mut ctx).await.unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("pinned to dynamic upstream snapshot generation 5"),
+        "the load balancer must not use a newer generation than the route decision: {error}"
+    );
+}

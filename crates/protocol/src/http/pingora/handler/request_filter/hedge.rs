@@ -398,16 +398,19 @@ fn next_address(
     if exclude.is_empty() {
         return Some(Arc::clone(primary));
     }
-    reselector
-        .select_address(health_state(registry, cluster), exclude)
-        .and_then(|address| {
-            if exclude.iter().any(|started| started.as_ref() == address.as_ref()) {
-                reselector.release(address.as_ref());
-                None
-            } else {
-                Some(address)
-            }
-        })
+    let health = if reselector.uses_cluster_health() {
+        health_state(registry, cluster)
+    } else {
+        None
+    };
+    reselector.select_address(health, exclude).and_then(|address| {
+        if exclude.iter().any(|started| started.as_ref() == address.as_ref()) {
+            reselector.release(address.as_ref());
+            None
+        } else {
+            Some(address)
+        }
+    })
 }
 
 /// Health snapshot for `cluster`, when the pipeline has a registry.

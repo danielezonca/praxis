@@ -150,6 +150,8 @@ fn check_after_binder(filters: &[PipelineFilter], publisher: usize, binder: &Fou
             push(pf.filter.name(), "publishes again");
         } else if pf.filter.selects_cluster() {
             push(pf.filter.name(), "selects a cluster");
+        } else if pf.filter.selects_upstream_endpoint() && !pf.filter.seals_upstream_endpoint() {
+            push(pf.filter.name(), "selects an endpoint");
         } else if pf.filter.name() == "iterative_request_router" {
             push(pf.filter.name(), "starts its own exchange");
         }
@@ -293,7 +295,8 @@ mod tests {
     use crate::pipeline::{
         branch::ResolvedBranchCondition,
         test_filters::{
-            credential_binder, credential_injector, lb_filter, noop_filter, publisher_filter, selector_filter,
+            credential_binder, credential_injector, endpoint_selector_filter, lb_filter, noop_filter, publisher_filter,
+            selector_filter,
         },
     };
 
@@ -440,6 +443,27 @@ mod tests {
             &[publisher_filter("publisher"), host],
             "filter 'router' selects a cluster after 'binder'",
         );
+    }
+
+    #[test]
+    fn an_arbitrary_endpoint_selector_after_the_binder_is_refused() {
+        assert_refused(
+            &[
+                publisher_filter("publisher"),
+                credential_binder("binder"),
+                endpoint_selector_filter("endpoint_selector"),
+            ],
+            "filter 'endpoint_selector' selects an endpoint after 'binder'",
+        );
+    }
+
+    #[test]
+    fn a_sealed_load_balancer_after_the_binder_is_allowed() {
+        assert_accepted(&[
+            publisher_filter("publisher"),
+            credential_binder("binder"),
+            lb_filter(&["openai"]),
+        ]);
     }
 
     #[test]

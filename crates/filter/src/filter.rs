@@ -241,6 +241,28 @@ pub trait HttpFilter: Send + Sync {
         false
     }
 
+    /// Whether this filter's endpoint selection is sealed to a validated
+    /// cluster.
+    ///
+    /// Credential-binder validation permits a sealed load balancer after the
+    /// binder: it can only choose an endpoint that belongs to the routed
+    /// cluster. An arbitrary endpoint setter, such as `endpoint_selector`,
+    /// leaves the default `false` and remains forbidden after the binder.
+    fn seals_upstream_endpoint(&self) -> bool {
+        false
+    }
+
+    /// Whether this filter resolves cluster IDs from a request-supplied
+    /// dynamic upstream snapshot.
+    ///
+    /// Pipeline validation treats such a load balancer as able to serve any
+    /// opaque ID its router may select, rather than requiring every ID to be
+    /// declared in static configuration.
+    #[cfg(feature = "dynamic-upstreams")]
+    fn uses_dynamic_upstream_snapshot(&self) -> bool {
+        false
+    }
+
     /// The cluster names this filter may select at runtime.
     ///
     /// Return every configured cluster target so pipeline validation

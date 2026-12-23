@@ -92,6 +92,35 @@ pub(super) fn reachable_lb_clusters(filters: &[PipelineFilter]) -> HashSet<Strin
     out
 }
 
+/// Whether any reachable filter resolves clusters from a dynamic snapshot.
+///
+/// Recurses into every branch: a dynamic load balancer anywhere makes the
+/// pipeline depend on the request's snapshot at that point.
+#[cfg(feature = "dynamic-upstreams")]
+pub(super) fn any_dynamic_lb(filters: &[PipelineFilter]) -> bool {
+    filters.iter().any(|pf| {
+        pf.filter.uses_dynamic_upstream_snapshot() || pf.branches.iter().any(|branch| any_dynamic_lb(&branch.filters))
+    })
+}
+
+/// Whether a dynamic-snapshot load balancer is guaranteed to run for a
+/// selection at this level.
+///
+/// Mirrors [`reachable_lb_clusters`]: top-level filters plus unconditional
+/// branches on unconditional hosts. A conditional dynamic load balancer may
+/// not run, so it cannot satisfy a top-level dynamic selection.
+#[cfg(feature = "dynamic-upstreams")]
+pub(super) fn reachable_dynamic_lb(filters: &[PipelineFilter]) -> bool {
+    filters.iter().any(|pf| {
+        pf.filter.uses_dynamic_upstream_snapshot()
+            || (pf.conditions.is_empty()
+                && pf
+                    .branches
+                    .iter()
+                    .any(|branch| branch.condition.is_none() && reachable_dynamic_lb(&branch.filters)))
+    })
+}
+
 /// Cluster names that a binding filter (`binds_upstream`) may publish as the
 /// logical upstream, recursing into branch sub-chains.
 ///
@@ -132,6 +161,8 @@ mod tests {
     use super::*;
     #[cfg(feature = "upstream-binding")]
     use crate::pipeline::test_filters::binding_router;
+    #[cfg(feature = "dynamic-upstreams")]
+    use crate::pipeline::test_filters::dynamic_lb_filter;
     use crate::pipeline::test_filters::{lb_filter, noop_filter, selector_filter};
 
     #[test]
@@ -370,6 +401,45 @@ mod tests {
             bindable_clusters(&filters),
             HashSet::from(["nested".to_owned()]),
             "a binding router inside a branch should contribute its bindable cluster"
+        );
+    }
+
+    #[cfg(feature = "dynamic-upstreams")]
+    #[test]
+    fn dynamic_lb_is_reachable_at_top_level() {
+        assert!(
+            reachable_dynamic_lb(&[dynamic_lb_filter()]),
+            "a top-level dynamic load balancer must cover dynamic IDs"
+        );
+        assert!(
+            any_dynamic_lb(&[dynamic_lb_filter()]),
+            "the pipeline must report a dynamic load balancer"
+        );
+    }
+
+    #[cfg(feature = "dynamic-upstreams")]
+    #[test]
+    fn dynamic_lb_in_unconditional_branch_is_reachable() {
+        let filters = [host_with(None, vec![dynamic_lb_filter()])];
+
+        assert!(
+            reachable_dynamic_lb(&filters),
+            "an unconditional branch dynamic load balancer must cover top-level dynamic IDs"
+        );
+    }
+
+    #[cfg(feature = "dynamic-upstreams")]
+    #[test]
+    fn dynamic_lb_in_conditional_branch_is_not_reachable() {
+        let filters = [host_with(Some(cond()), vec![dynamic_lb_filter()])];
+
+        assert!(
+            !reachable_dynamic_lb(&filters),
+            "a conditional dynamic load balancer must not cover top-level dynamic IDs"
+        );
+        assert!(
+            any_dynamic_lb(&filters),
+            "the pipeline must still see the conditional dynamic load balancer"
         );
     }
 }

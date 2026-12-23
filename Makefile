@@ -180,10 +180,11 @@ check-library-consumer: ## check a standalone default library consumer
 check-features: ## check each optional feature on its own
 	cargo check -p praxis-proxy-filter --no-default-features --features bandwidth --all-targets
 	cargo check -p praxis-proxy-filter --no-default-features --features managed-websocket --all-targets
+	cargo check -p praxis-proxy-filter --no-default-features --features dynamic-upstreams --all-targets
 	cargo check -p praxis-proxy-protocol --no-default-features --features managed-websocket --all-targets
 	cargo check -p praxis-tests-integration --no-default-features --features managed-websocket --test suite
 	@for f in policy-builtins config-reload admin-api otel basic-auth-filter bandwidth \
-	          cloud-events-filter upstream-binding iterative-request-router \
+	          cloud-events-filter upstream-binding dynamic-upstreams iterative-request-router \
 	          router-json-aliases slow-start bound-upstream-request-body chain-binding spiffe \
 	          udp-proxy access-log-syslog hedged-requests tls-health-check forward-proxy overload-actions runtime-services composition-config; do \
 		echo "== cargo check -p praxis-proxy --no-default-features --features pingora,$$f --all-targets =="; \

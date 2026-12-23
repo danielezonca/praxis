@@ -383,10 +383,13 @@ pub(super) fn check_misaligned_clusters(filters: &[PipelineFilter], errors: &mut
     // selection, so the top-level check must still run against top_lb. A
     // bound-consuming load balancer the binding router reaches counts too,
     // even when it lives in an IRR step.
-    let any_lb = !super::clusters::extract_lb_clusters(filters).is_empty() || any_consumes_bound_upstream(filters);
+    let (top_dynamic, any_dynamic) = dynamic_coverage(filters);
+    let any_lb = !super::clusters::extract_lb_clusters(filters).is_empty()
+        || any_consumes_bound_upstream(filters)
+        || any_dynamic;
     if !top_selected.is_empty() && any_lb {
         for cluster in &top_selected {
-            if !top_lb.contains(cluster.as_str()) {
+            if !top_dynamic && !top_lb.contains(cluster.as_str()) {
                 errors.push(format!(
                     "cluster-selecting filter references cluster \
                      '{cluster}' which is not defined in the \
@@ -396,7 +399,7 @@ pub(super) fn check_misaligned_clusters(filters: &[PipelineFilter], errors: &mut
         }
     }
 
-    check_branch_cluster_demands(filters, &top_lb, any_lb, errors);
+    check_branch_cluster_demands(filters, &top_lb, top_dynamic, any_lb, errors);
 
     // The unused-cluster warning stays whole-pipeline: a cluster selected
     // only inside a branch still counts as used.
@@ -409,6 +412,25 @@ pub(super) fn check_misaligned_clusters(filters: &[PipelineFilter], errors: &mut
                 "load_balancer defines cluster not referenced by any cluster-selecting filter"
             );
         }
+    }
+}
+
+/// Dynamic-snapshot load-balancer coverage at and below this level.
+///
+/// Returns `(top_level_reachable, anywhere)`. Without the feature both are
+/// false, so every ID must be statically declared.
+fn dynamic_coverage(filters: &[PipelineFilter]) -> (bool, bool) {
+    #[cfg(feature = "dynamic-upstreams")]
+    {
+        (
+            super::clusters::reachable_dynamic_lb(filters),
+            super::clusters::any_dynamic_lb(filters),
+        )
+    }
+    #[cfg(not(feature = "dynamic-upstreams"))]
+    {
+        let _ = filters;
+        (false, false)
     }
 }
 
@@ -429,6 +451,7 @@ pub(super) fn check_misaligned_clusters(filters: &[PipelineFilter], errors: &mut
 fn check_branch_cluster_demands(
     filters: &[PipelineFilter],
     inherited_lb: &std::collections::HashSet<String>,
+    inherited_dynamic: bool,
     any_lb: bool,
     errors: &mut Vec<String>,
 ) {
@@ -436,11 +459,15 @@ fn check_branch_cluster_demands(
         for branch in &pf.branches {
             let mut available = inherited_lb.clone();
             available.extend(super::clusters::reachable_lb_clusters(&branch.filters));
+            #[cfg(feature = "dynamic-upstreams")]
+            let available_dynamic = inherited_dynamic || super::clusters::reachable_dynamic_lb(&branch.filters);
+            #[cfg(not(feature = "dynamic-upstreams"))]
+            let available_dynamic = inherited_dynamic;
 
             let demands = super::clusters::level_selected_clusters(&branch.filters);
             if any_lb {
                 for cluster in &demands {
-                    if !available.contains(cluster.as_str()) {
+                    if !available_dynamic && !available.contains(cluster.as_str()) {
                         errors.push(format!(
                             "cluster-selecting filter in branch '{name}' references cluster \
                              '{cluster}' which is not defined in any load_balancer \
@@ -451,7 +478,7 @@ fn check_branch_cluster_demands(
                 }
             }
 
-            check_branch_cluster_demands(&branch.filters, &available, any_lb, errors);
+            check_branch_cluster_demands(&branch.filters, &available, available_dynamic, any_lb, errors);
         }
     }
 }
@@ -1142,6 +1169,8 @@ mod tests {
     use praxis_core::config::{ConditionMatch, SelectedUpstreamMatch};
 
     use super::*;
+    #[cfg(feature = "dynamic-upstreams")]
+    use crate::pipeline::test_filters::dynamic_lb_filter;
     use crate::pipeline::test_filters::{
         admitting_head_filter, head_filter, lb_filter, noop_filter_with_conditions, selector_filter,
     };
@@ -1261,6 +1290,34 @@ mod tests {
                 "a branch trace_context is evaluated when its branch runs, after routing: {errors:?}"
             );
         }
+    }
+
+    #[cfg(feature = "dynamic-upstreams")]
+    #[test]
+    fn misaligned_check_accepts_opaque_ids_served_by_a_dynamic_lb() {
+        let filters = [selector_filter("router", &["tenant/model-a"]), dynamic_lb_filter()];
+        let mut errors = Vec::new();
+
+        check_misaligned_clusters(&filters, &mut errors);
+
+        assert!(
+            errors.is_empty(),
+            "a dynamic load balancer must satisfy opaque router IDs without static declarations: {errors:?}"
+        );
+    }
+
+    #[cfg(feature = "dynamic-upstreams")]
+    #[test]
+    fn misaligned_check_still_requires_a_reachable_dynamic_lb() {
+        let filters = [selector_filter("router", &["tenant/model-a"]), lb_filter(&["web"])];
+        let mut errors = Vec::new();
+
+        check_misaligned_clusters(&filters, &mut errors);
+
+        assert!(
+            errors.iter().any(|error| error.contains("tenant/model-a")),
+            "an ordinary static load balancer must not cover a dynamic ID: {errors:?}"
+        );
     }
 
     #[cfg(feature = "upstream-binding")]

@@ -30,6 +30,29 @@ pub(in crate::pipeline) fn lb_filter(clusters: &[&str]) -> PipelineFilter {
     capability_filter(CapabilityFilter {
         load_balancer_clusters: owned(clusters),
         name: "load_balancer",
+        seals_upstream_endpoint: true,
+        selects_upstream_endpoint: true,
+        ..CapabilityFilter::default()
+    })
+}
+
+/// A dynamic-snapshot load-balancer stand-in that can serve any opaque ID.
+#[cfg(feature = "dynamic-upstreams")]
+pub(in crate::pipeline) fn dynamic_lb_filter() -> PipelineFilter {
+    capability_filter(CapabilityFilter {
+        name: "load_balancer",
+        seals_upstream_endpoint: true,
+        selects_upstream_endpoint: true,
+        uses_dynamic_upstream_snapshot: true,
+        ..CapabilityFilter::default()
+    })
+}
+
+/// An arbitrary endpoint setter, such as the built-in `endpoint_selector`.
+pub(in crate::pipeline) fn endpoint_selector_filter(name: &'static str) -> PipelineFilter {
+    capability_filter(CapabilityFilter {
+        name,
+        selects_upstream_endpoint: true,
         ..CapabilityFilter::default()
     })
 }
@@ -128,6 +151,8 @@ pub(in crate::pipeline) fn bound_lb(clusters: &[&str]) -> PipelineFilter {
         load_balancer_clusters: owned(clusters),
         consumes_bound_upstream: true,
         bound_upstream_clusters: owned(clusters),
+        seals_upstream_endpoint: true,
+        selects_upstream_endpoint: true,
         ..CapabilityFilter::default()
     })
 }
@@ -227,6 +252,10 @@ struct CapabilityFilter {
     injects_upstream_credential: bool,
     route_decision_publisher: Option<RouteDecisionPublisher>,
     selects_cluster: bool,
+    selects_upstream_endpoint: bool,
+    seals_upstream_endpoint: bool,
+    #[cfg(feature = "dynamic-upstreams")]
+    uses_dynamic_upstream_snapshot: bool,
     selected_clusters: Vec<String>,
     load_balancer_clusters: Vec<String>,
     #[cfg(feature = "upstream-binding")]
@@ -267,6 +296,19 @@ impl HttpFilter for CapabilityFilter {
 
     fn selects_cluster(&self) -> bool {
         self.selects_cluster
+    }
+
+    fn selects_upstream_endpoint(&self) -> bool {
+        self.selects_upstream_endpoint
+    }
+
+    fn seals_upstream_endpoint(&self) -> bool {
+        self.seals_upstream_endpoint
+    }
+
+    #[cfg(feature = "dynamic-upstreams")]
+    fn uses_dynamic_upstream_snapshot(&self) -> bool {
+        self.uses_dynamic_upstream_snapshot
     }
 
     fn selected_clusters(&self) -> Vec<String> {

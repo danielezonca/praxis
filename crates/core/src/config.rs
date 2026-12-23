@@ -79,6 +79,8 @@ pub use runtime::{DEFAULT_SUBREQUEST_POOL_SIZE, RuntimeConfig};
 pub(crate) use telemetry::OTLP_PROTOCOL_ENV_VAR;
 pub use telemetry::TelemetryConfig;
 pub use udp::{UdpConfig, UdpRoutingMode};
+#[cfg(feature = "dynamic-upstreams")]
+pub use validate::validate_dynamic_clusters;
 pub use validate::{
     ClusterDeclarations, MAX_BRANCH_DEPTH, MAX_ITERATIONS_CEILING, TERMINAL_FILTERS, count_build_branches,
     is_ssrf_sensitive, resolve_chain_entries_references, validate_chain_entries_branch_chains,

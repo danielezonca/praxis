@@ -58,6 +58,8 @@ mod condition;
 mod context;
 #[cfg(feature = "chain-binding")]
 mod credentials;
+#[cfg(feature = "dynamic-upstreams")]
+mod dynamic_upstream;
 mod error_response;
 mod extensions;
 mod factory;
@@ -184,6 +186,8 @@ pub use context::{
 };
 #[cfg(feature = "chain-binding")]
 pub use credentials::{DeferredCredential, PendingCredentials};
+#[cfg(feature = "dynamic-upstreams")]
+pub use dynamic_upstream::{DynamicCluster, DynamicClusterDefinition, DynamicUpstreamError, DynamicUpstreamSnapshot};
 pub use error_response::{
     ErrorResponseContext, ErrorResponseFormatter, ErrorResponseFormatterHandle, FormattedErrorResponse,
 };

@@ -132,6 +132,17 @@ impl AnyFilter {
         self.http().is_some_and(HttpFilter::selects_upstream_endpoint)
     }
 
+    /// Whether this filter's endpoint selection is sealed to a validated cluster.
+    pub fn seals_upstream_endpoint(&self) -> bool {
+        self.http().is_some_and(HttpFilter::seals_upstream_endpoint)
+    }
+
+    /// Whether this filter resolves IDs from a dynamic upstream snapshot.
+    #[cfg(feature = "dynamic-upstreams")]
+    pub fn uses_dynamic_upstream_snapshot(&self) -> bool {
+        self.http().is_some_and(HttpFilter::uses_dynamic_upstream_snapshot)
+    }
+
     /// HTTP-only capabilities are absent on transport filters.
     fn http(&self) -> Option<&dyn HttpFilter> {
         if let Self::Http(filter) = self {

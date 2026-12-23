@@ -51,6 +51,12 @@ pub struct EndpointReselector {
     /// `None` keeps configured weights. A shared reselector leaves this empty;
     /// a request whose cluster is scaling gets its own reselector.
     weights: Option<EffectiveWeights>,
+
+    /// Whether retry reselection may use the static health registry.
+    ///
+    /// Dynamic snapshot clusters have no static health entry, so they must
+    /// not accidentally read health for a static cluster with the same name.
+    use_cluster_health: bool,
 }
 
 impl EndpointReselector {
@@ -80,7 +86,25 @@ impl EndpointReselector {
             retry_policy,
             retry_state,
             weights: None,
+            use_cluster_health: true,
         }
+    }
+
+    /// Keep retry reselection away from the static health registry.
+    #[must_use]
+    pub(super) fn without_cluster_health(mut self) -> Self {
+        self.use_cluster_health = false;
+        self
+    }
+
+    /// Whether retry reselection may use the static health registry.
+    ///
+    /// Dynamic snapshot selections return `false`; static clusters return
+    /// `true`. The protocol layer consults this before looking up health by
+    /// the request's cluster name.
+    #[must_use]
+    pub fn uses_cluster_health(&self) -> bool {
+        self.use_cluster_health
     }
 
     /// Remember the ramp snapshot used for the first pick of this request.
