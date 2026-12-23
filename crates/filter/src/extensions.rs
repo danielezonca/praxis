@@ -121,10 +121,15 @@ impl AuthenticatedIdentity {
     /// This is the construction seam for downstream filters that authenticate
     /// a principal themselves and need to publish the resulting identity for
     /// other filters. Callers must already have authenticated the principal
-    /// and must not pass unverified client input, such as a subject, role,
-    /// team, or claim copied from a request header or body. Praxis does not
-    /// authenticate the principal or validate the supplied claims;
+    /// and pass only a raw-credential-free projection of the verified identity:
+    /// never a password, token, cookie, authorization header, or other reusable
+    /// credential. Do not pass unverified client input, such as a subject,
+    /// role, team, or claim copied from a request header or body. Praxis does
+    /// not authenticate the principal or validate the supplied claims;
     /// constructing a value asserts that the caller already did.
+    ///
+    /// Custom claims must follow the built-in-producer conventions documented
+    /// on [`Self::custom_claims`].
     ///
     /// Returns `None` when `subject_id` is empty. Roles, teams, and custom
     /// claims are preserved as supplied; duplicate roles or teams collapse
@@ -173,9 +178,12 @@ impl AuthenticatedIdentity {
 
     /// Provider-mapped custom claims from the validated identity.
     ///
-    /// Registered JWT claims and claims promoted to typed fields are excluded.
-    /// Strings are preserved; other JSON values use their compact serialized
-    /// form to maintain this type's string-valued contract.
+    /// Built-in producers follow these conventions: registered JWT claims and
+    /// claims promoted to typed fields are excluded; strings are preserved;
+    /// other JSON values use their compact serialized form to maintain this
+    /// type's string-valued contract. [`AuthenticatedIdentity::from_trusted_parts`]
+    /// does not enforce or normalize these conventions, so external producers
+    /// must preserve them when supplying custom claims.
     ///
     /// Wire adapters must explicitly allowlist and bound claims before
     /// serializing them outside Praxis.

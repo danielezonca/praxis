@@ -9,7 +9,7 @@
     clippy::tests_outside_test_module
 )]
 
-use praxis_filter::AuthenticatedIdentity;
+use praxis_filter::{AuthenticatedIdentity, RequestExtensions};
 
 #[test]
 fn downstream_filters_can_publish_an_authenticated_identity() {
@@ -20,6 +20,12 @@ fn downstream_filters_can_publish_an_authenticated_identity() {
         [("region".to_owned(), "us-east".to_owned())],
     )
     .expect("non-empty subject");
+
+    let mut extensions = RequestExtensions::new();
+    extensions.insert(identity);
+    let identity = extensions
+        .get::<AuthenticatedIdentity>()
+        .expect("published identity should be retrievable");
 
     assert_eq!(identity.subject_id(), "alice", "subject should read back");
     assert_eq!(
