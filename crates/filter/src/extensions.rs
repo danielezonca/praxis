@@ -95,11 +95,13 @@ pub struct ClusterNotContacted;
 /// authentication succeeded and produced a non-empty subject identifier; it
 /// does not by itself mean that every subsequent operation was authorized.
 ///
-/// The fields are intentionally read-only outside this crate. Only trusted
-/// built-in producers can construct the value, while external filters can
-/// inspect it through the getters below. The type deliberately does not
-/// implement serialization so wire adapters must choose an explicit output
-/// format rather than serializing authentication state wholesale.
+/// The fields are intentionally read-only outside this crate. Trusted
+/// authentication filters construct the value with
+/// [`AuthenticatedIdentity::from_trusted_parts`] after they have verified the
+/// principal; consumers inspect it through the getters below. The type
+/// deliberately does not implement serialization so wire adapters must choose
+/// an explicit output format rather than serializing authentication state
+/// wholesale.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AuthenticatedIdentity {
     /// Stable identifier of the authenticated subject.
@@ -113,11 +115,21 @@ pub struct AuthenticatedIdentity {
 }
 
 impl AuthenticatedIdentity {
-    /// Construct a raw-credential-free identity from trusted, normalized parts.
+    /// Construct an identity from parts produced by an authentication step
+    /// the caller has already completed.
     ///
-    /// Returns `None` when authentication did not produce a subject ID.
-    #[cfg(any(feature = "basic-auth-filter", feature = "policy-engine", test))]
-    pub(crate) fn new(
+    /// This is the construction seam for downstream filters that authenticate
+    /// a principal themselves and need to publish the resulting identity for
+    /// other filters. Callers must already have authenticated the principal
+    /// and must not pass unverified client input, such as a subject, role,
+    /// team, or claim copied from a request header or body. Praxis does not
+    /// authenticate the principal or validate the supplied claims;
+    /// constructing a value asserts that the caller already did.
+    ///
+    /// Returns `None` when `subject_id` is empty. Roles, teams, and custom
+    /// claims are preserved as supplied; duplicate roles or teams collapse
+    /// into the exposed sets.
+    pub fn from_trusted_parts(
         subject_id: String,
         roles: impl IntoIterator<Item = String>,
         teams: impl IntoIterator<Item = String>,
@@ -129,6 +141,19 @@ impl AuthenticatedIdentity {
             teams: teams.into_iter().collect(),
             custom_claims: custom_claims.into_iter().collect(),
         })
+    }
+
+    /// Construct a raw-credential-free identity from trusted, normalized parts.
+    ///
+    /// Returns `None` when authentication did not produce a subject ID.
+    #[cfg(any(feature = "basic-auth-filter", feature = "policy-engine", test))]
+    pub(crate) fn new(
+        subject_id: String,
+        roles: impl IntoIterator<Item = String>,
+        teams: impl IntoIterator<Item = String>,
+        custom_claims: impl IntoIterator<Item = (String, String)>,
+    ) -> Option<Self> {
+        Self::from_trusted_parts(subject_id, roles, teams, custom_claims)
     }
 
     /// Stable identifier of the authenticated subject.
@@ -456,6 +481,55 @@ mod tests {
                 std::iter::empty(),
             )
             .is_none(),
+            "an empty subject must not produce an identity",
+        );
+    }
+
+    #[test]
+    fn authenticated_identity_from_trusted_parts_rejects_empty_subject() {
+        assert!(
+            AuthenticatedIdentity::from_trusted_parts(
+                String::new(),
+                ["admin".to_owned()],
+                ["platform".to_owned()],
+                [("region".to_owned(), "us-east".to_owned())],
+            )
+            .is_none(),
+            "non-empty roles, teams, or claims must not substitute for a subject",
+        );
+    }
+
+    #[test]
+    fn authenticated_identity_from_trusted_parts_preserves_verified_parts() {
+        let identity = AuthenticatedIdentity::from_trusted_parts(
+            "alice".to_owned(),
+            ["writer".to_owned(), "admin".to_owned(), "admin".to_owned()],
+            ["platform".to_owned(), "sre".to_owned()],
+            [
+                ("region".to_owned(), "us-east".to_owned()),
+                ("session".to_owned(), "abc123".to_owned()),
+            ],
+        )
+        .expect("non-empty subject");
+
+        assert_eq!(identity.subject_id(), "alice", "subject should read back");
+        assert_eq!(
+            identity.roles().iter().map(String::as_str).collect::<Vec<_>>(),
+            ["admin", "writer"],
+            "roles should be preserved as a sorted set without duplicates",
+        );
+        assert_eq!(
+            identity.teams().iter().map(String::as_str).collect::<Vec<_>>(),
+            ["platform", "sre"],
+            "teams should be preserved as a sorted set",
+        );
+        assert_eq!(
+            identity.custom_claims(),
+            &BTreeMap::from([
+                ("region".to_owned(), "us-east".to_owned()),
+                ("session".to_owned(), "abc123".to_owned()),
+            ]),
+            "custom claims should round-trip unchanged",
         );
     }
 

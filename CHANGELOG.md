@@ -19,6 +19,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `AuthenticatedIdentity::from_trusted_parts` lets downstream filters publish
+  an identity whose principal they have already authenticated. The constructor
+  rejects an empty subject and keeps the identity fields read-only; it does not
+  validate caller-supplied roles, teams, or claims.
+
 - Routers in any crate can publish a typed `RouteDecision` (cluster, candidate
   and required credential) through a `RouteDecisionPublisher`, and later
   filters read it with `HttpFilterContext::route_decision`. One publication
