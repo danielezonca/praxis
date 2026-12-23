@@ -2699,3 +2699,554 @@ async fn route_decision_generation_mismatch_fails_closed() {
         "the load balancer must not use a newer generation than the route decision: {error}"
     );
 }
+
+// -----------------------------------------------------------------------------
+// Dynamic destination integrity
+// -----------------------------------------------------------------------------
+
+/// A snapshot containing two clusters in one generation, for retarget tests.
+#[cfg(feature = "dynamic-upstreams")]
+fn two_cluster_snapshot(generation: u64, first: &str, second: &str) -> crate::DynamicUpstreamSnapshot {
+    crate::DynamicUpstreamSnapshot::new(
+        generation,
+        [
+            (first, Cluster::with_defaults(first, vec!["10.0.0.1:8080".into()])),
+            (second, Cluster::with_defaults(second, vec!["10.0.0.2:8080".into()])),
+        ],
+    )
+    .unwrap()
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[tokio::test]
+async fn dynamic_lb_rejects_same_generation_context_cluster_mutation() {
+    use crate::{CredentialRequirement, RouteDecision, RouteDecisionPublisher};
+
+    let lb = dynamic_lb("");
+    let req = crate::test_utils::make_request(http::Method::POST, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.extensions.insert(two_cluster_snapshot(5, "tenant/a", "tenant/b"));
+    let decision = RouteDecision::new(
+        "test_router",
+        "tenant/a",
+        "candidate",
+        CredentialRequirement::NotRequired,
+    )
+    .unwrap();
+    RouteDecisionPublisher::new().publish(&mut ctx, decision).unwrap();
+    assert_eq!(ctx.cluster.as_deref(), Some("tenant/a"), "the decision routes A");
+
+    ctx.cluster = Some(Arc::from("tenant/b"));
+    let error = lb.on_request(&mut ctx).await.unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("does not match route decision cluster 'tenant/a'"),
+        "a same-generation A -> B mutation must fail closed: {error}"
+    );
+    assert!(ctx.upstream.is_none(), "the mutated destination must not be used");
+}
+
+#[cfg(all(feature = "dynamic-upstreams", feature = "upstream-binding"))]
+#[tokio::test]
+async fn dynamic_lb_rejects_a_conflicting_frozen_binding() {
+    let lb = dynamic_lb("");
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.cluster = Some(Arc::from("tenant/model"));
+    ctx.extensions
+        .insert(dynamic_snapshot(1, "tenant/model", &["10.0.0.1:8080"]));
+    ctx.publish_bound_upstream(Arc::from("tenant/other"), None, None)
+        .unwrap();
+    ctx.freeze_bound_upstream();
+
+    let error = lb.on_request(&mut ctx).await.unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("conflicts with bound cluster 'tenant/other' in the frozen logical binding"),
+        "a conflicting frozen binding must fail closed: {error}"
+    );
+    assert!(ctx.upstream.is_none(), "no endpoint may be selected for the conflict");
+}
+
+/// A publisher that decides `cluster` with a credential.
+#[cfg(feature = "dynamic-upstreams")]
+struct DecisionPublisher {
+    /// Publisher handle.
+    publisher: crate::RouteDecisionPublisher,
+    /// Cluster the decision names.
+    cluster: &'static str,
+    /// Credential requirement recorded on the decision.
+    credential: crate::CredentialRequirement,
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[async_trait::async_trait]
+impl crate::HttpFilter for DecisionPublisher {
+    fn name(&self) -> &'static str {
+        "decision_publisher"
+    }
+
+    fn route_decision_publisher(&self) -> Option<&crate::RouteDecisionPublisher> {
+        Some(&self.publisher)
+    }
+
+    fn selects_cluster(&self) -> bool {
+        true
+    }
+
+    async fn on_request(&self, ctx: &mut crate::HttpFilterContext<'_>) -> Result<FilterAction, crate::FilterError> {
+        let decision = crate::RouteDecision::new("test_router", self.cluster, "candidate", self.credential.clone())?;
+        self.publisher.publish(ctx, decision)?;
+        Ok(FilterAction::Continue)
+    }
+}
+
+/// Mutate the exchange cluster after routing, modelling a confused or
+/// malicious filter that tries to redirect the request.
+#[cfg(feature = "dynamic-upstreams")]
+struct RetargetCluster(&'static str);
+
+#[cfg(feature = "dynamic-upstreams")]
+#[async_trait::async_trait]
+impl crate::HttpFilter for RetargetCluster {
+    fn name(&self) -> &'static str {
+        "retarget"
+    }
+
+    async fn on_request(&self, ctx: &mut crate::HttpFilterContext<'_>) -> Result<FilterAction, crate::FilterError> {
+        ctx.cluster = Some(Arc::from(self.0));
+        Ok(FilterAction::Continue)
+    }
+}
+
+/// `(route decision cluster, credential reference, upstream address)`.
+#[cfg(feature = "dynamic-upstreams")]
+type SentCredentialLog = Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
+
+/// Records any request that reaches transport with an upstream selected.
+#[cfg(feature = "dynamic-upstreams")]
+#[derive(Default)]
+struct CredentialTransportProbe {
+    /// Requests that reached transport.
+    sent: SentCredentialLog,
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[async_trait::async_trait]
+impl crate::HttpFilter for CredentialTransportProbe {
+    fn name(&self) -> &'static str {
+        "credential_transport_probe"
+    }
+
+    async fn on_request(&self, ctx: &mut crate::HttpFilterContext<'_>) -> Result<FilterAction, crate::FilterError> {
+        if let (Some(upstream), Some(decision)) = (ctx.upstream.as_ref(), ctx.route_decision()) {
+            let credential = match decision.credential() {
+                crate::CredentialRequirement::Required { reference, .. } => reference.to_string(),
+                crate::CredentialRequirement::NotRequired => "none".to_owned(),
+            };
+            self.sent
+                .lock()
+                .unwrap()
+                .push((decision.cluster().to_owned(), credential, upstream.address.to_string()));
+        }
+        Ok(FilterAction::Continue)
+    }
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[tokio::test]
+async fn pipeline_same_generation_retarget_cannot_send_a_credential_to_b() {
+    use crate::{
+        CredentialReference, CredentialRequirement, CredentialStrategy, FilterPipeline, any_filter::AnyFilter,
+        pipeline::filter::PipelineFilter,
+    };
+
+    let credential = CredentialRequirement::required(
+        CredentialReference::kubernetes_secret("a-credential", "grid", "token").unwrap(),
+        CredentialStrategy::Bearer,
+    );
+    let publisher = DecisionPublisher {
+        publisher: crate::RouteDecisionPublisher::new(),
+        cluster: "tenant/a",
+        credential,
+    };
+    let probe = Arc::new(CredentialTransportProbe::default());
+    let dynamic = dynamic_lb("");
+    let pipeline = FilterPipeline::from_filters(vec![
+        PipelineFilter::new(0, AnyFilter::Http(Box::new(publisher)), vec![], vec![]),
+        PipelineFilter::new(
+            1,
+            AnyFilter::Http(Box::new(RetargetCluster("tenant/b"))),
+            vec![],
+            vec![],
+        ),
+        PipelineFilter::new(2, AnyFilter::Http(dynamic), vec![], vec![]),
+        PipelineFilter::new(
+            3,
+            AnyFilter::Http(Box::new(CredentialTransportProbe {
+                sent: Arc::clone(&probe.sent),
+            })),
+            vec![],
+            vec![],
+        ),
+    ]);
+    let req = crate::test_utils::make_request(http::Method::POST, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.extensions.insert(two_cluster_snapshot(5, "tenant/a", "tenant/b"));
+
+    let error = pipeline.execute_http_request(&mut ctx).await.unwrap_err();
+
+    assert!(
+        error.to_string().contains("does not match route decision cluster"),
+        "the retarget must fail closed: {error}"
+    );
+    assert!(
+        probe.sent.lock().unwrap().is_empty(),
+        "A's credential must never be transported to B: {:?}",
+        probe.sent.lock().unwrap()
+    );
+    assert!(ctx.upstream.is_none(), "no upstream may be selected after the error");
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+fn dynamic_lb_pipeline_filter(
+    filter_id: usize,
+    failure_mode: praxis_core::config::FailureMode,
+) -> crate::pipeline::filter::PipelineFilter {
+    let filter = dynamic_lb("");
+    let mut pf = crate::pipeline::filter::PipelineFilter::new(
+        filter_id,
+        crate::any_filter::AnyFilter::Http(filter),
+        vec![],
+        vec![],
+    );
+    pf.failure_mode = failure_mode;
+    pf
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+fn static_lb_pipeline_filter(
+    filter_id: usize,
+    cluster: &str,
+    endpoints: &[&str],
+) -> crate::pipeline::filter::PipelineFilter {
+    let filter = LoadBalancerFilter::new(&[test_cluster(cluster, endpoints)]);
+    crate::pipeline::filter::PipelineFilter::new(
+        filter_id,
+        crate::any_filter::AnyFilter::Http(Box::new(filter)),
+        vec![],
+        vec![],
+    )
+}
+
+/// Run a pipeline whose dynamic load balancer is configured fail-open and
+/// count requests that reach a transport probe.
+#[cfg(feature = "dynamic-upstreams")]
+async fn run_fail_open_dynamic_pipeline(
+    ctx: &mut crate::HttpFilterContext<'_>,
+    trailing: Vec<crate::pipeline::filter::PipelineFilter>,
+) -> (Result<FilterAction, crate::FilterError>, usize) {
+    use crate::{FilterPipeline, any_filter::AnyFilter, pipeline::filter::PipelineFilter};
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut filters = vec![dynamic_lb_pipeline_filter(0, praxis_core::config::FailureMode::Open)];
+    filters.extend(trailing);
+    filters.push(PipelineFilter::new(
+        filters.len(),
+        AnyFilter::Http(Box::new(CountingTransportProbe {
+            calls: Arc::clone(&calls),
+        })),
+        vec![],
+        vec![],
+    ));
+    let pipeline = FilterPipeline::from_filters(filters);
+    let result = pipeline.execute_http_request(ctx).await;
+    let calls = calls.load(std::sync::atomic::Ordering::SeqCst);
+    (result, calls)
+}
+
+/// Counts requests that reach it with an upstream selected.
+#[cfg(feature = "dynamic-upstreams")]
+struct CountingTransportProbe {
+    /// Number of transport attempts.
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[async_trait::async_trait]
+impl crate::HttpFilter for CountingTransportProbe {
+    fn name(&self) -> &'static str {
+        "transport_probe"
+    }
+
+    async fn on_request(&self, ctx: &mut crate::HttpFilterContext<'_>) -> Result<FilterAction, crate::FilterError> {
+        if ctx.upstream.is_some() {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(FilterAction::Continue)
+    }
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[tokio::test]
+async fn fail_open_dynamic_lb_still_fails_closed_for_a_missing_snapshot() {
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.cluster = Some(Arc::from("tenant/model"));
+
+    let (result, calls) = run_fail_open_dynamic_pipeline(&mut ctx, vec![]).await;
+
+    let error = result.unwrap_err();
+    assert!(
+        error.to_string().contains("no dynamic upstream snapshot"),
+        "a missing snapshot must fail closed even with failure_mode open: {error}"
+    );
+    assert_eq!(calls, 0, "no request may reach transport");
+    assert!(ctx.upstream.is_none(), "the failed dynamic lookup selects nothing");
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[tokio::test]
+async fn fail_open_dynamic_lb_still_fails_closed_for_an_unknown_snapshot_cluster() {
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.cluster = Some(Arc::from("tenant/model"));
+    ctx.extensions
+        .insert(dynamic_snapshot(1, "tenant/other", &["10.0.0.1:8080"]));
+
+    let (result, calls) = run_fail_open_dynamic_pipeline(&mut ctx, vec![]).await;
+
+    let error = result.unwrap_err();
+    assert!(
+        error.to_string().contains("unknown dynamic cluster 'tenant/model'"),
+        "an unknown dynamic ID must fail closed even with failure_mode open: {error}"
+    );
+    assert_eq!(calls, 0, "no request may reach transport");
+    assert!(ctx.upstream.is_none(), "the failed dynamic lookup selects nothing");
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[tokio::test]
+async fn fail_open_dynamic_lb_still_fails_closed_for_conflicting_snapshots() {
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.cluster = Some(Arc::from("tenant/model"));
+    ctx.extensions
+        .insert(dynamic_snapshot(1, "tenant/model", &["10.0.0.1:8080"]));
+    ctx.extensions
+        .insert(Arc::new(dynamic_snapshot(2, "tenant/model", &["10.0.0.2:8080"])));
+
+    let (result, calls) = run_fail_open_dynamic_pipeline(&mut ctx, vec![]).await;
+
+    let error = result.unwrap_err();
+    assert!(
+        error.to_string().contains("conflicting dynamic upstream snapshot"),
+        "conflicting snapshot extensions must fail closed even with failure_mode open: {error}"
+    );
+    assert_eq!(calls, 0, "no request may reach transport");
+    assert!(ctx.upstream.is_none(), "the conflicting snapshot selects nothing");
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[tokio::test]
+async fn fail_open_dynamic_lb_does_not_fall_through_to_a_static_lb() {
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.cluster = Some(Arc::from("tenant/model"));
+
+    let static_lb = static_lb_pipeline_filter(1, "tenant/model", &["10.0.0.9:8080"]);
+    let (result, calls) = run_fail_open_dynamic_pipeline(&mut ctx, vec![static_lb]).await;
+
+    let error = result.unwrap_err();
+    assert!(
+        error.to_string().contains("no dynamic upstream snapshot"),
+        "the dynamic failure must stay terminal: {error}"
+    );
+    assert_eq!(calls, 0, "the static load balancer must not serve the request");
+    assert!(
+        ctx.upstream.is_none(),
+        "a later static load balancer must not fall back after a dynamic error"
+    );
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[tokio::test]
+async fn preselected_endpoint_cannot_fall_through_to_a_static_lb() {
+    use crate::{EndpointSelectorFilter, context::TrustedHeaderMutation};
+
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.cluster = Some(Arc::from("tenant/model"));
+    ctx.extensions
+        .insert(dynamic_snapshot(1, "tenant/model", &["10.0.0.1:8080"]));
+    ctx.pre_read_mutations.push(TrustedHeaderMutation::Add(
+        "x-destination".parse().unwrap(),
+        "10.0.0.99:8080".to_owned(),
+    ));
+    let selector =
+        EndpointSelectorFilter::from_config(&serde_yaml::from_str("source_header: x-destination").unwrap()).unwrap();
+    let selector =
+        crate::pipeline::filter::PipelineFilter::new(0, crate::any_filter::AnyFilter::Http(selector), vec![], vec![]);
+    let dynamic = dynamic_lb_pipeline_filter(1, praxis_core::config::FailureMode::Open);
+    let static_lb = static_lb_pipeline_filter(2, "tenant/model", &["10.0.0.9:8080"]);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pipeline = crate::FilterPipeline::from_filters(vec![
+        selector,
+        dynamic,
+        static_lb,
+        crate::pipeline::filter::PipelineFilter::new(
+            3,
+            crate::any_filter::AnyFilter::Http(Box::new(CountingTransportProbe {
+                calls: Arc::clone(&calls),
+            })),
+            vec![],
+            vec![],
+        ),
+    ]);
+
+    let error = pipeline.execute_http_request(&mut ctx).await.unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("preselected upstream cannot override a dynamic snapshot destination"),
+        "the preselected endpoint must fail closed: {error}"
+    );
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "neither the dynamic nor static load balancer may transport the request"
+    );
+    assert_eq!(
+        ctx.upstream.as_ref().map(|upstream| upstream.address.as_ref()),
+        Some("10.0.0.99:8080"),
+        "the failed dynamic load balancer must leave the preselected address untouched"
+    );
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[tokio::test]
+async fn static_preset_does_not_overwrite_a_dynamic_destination() {
+    let dynamic_cluster = Cluster {
+        http: praxis_core::config::ClusterHttpOptions {
+            application_protocol: Some(Arc::from("dynamic_protocol")),
+            application_provider: Some(Arc::from("dynamic_provider")),
+            base_path: Some(Arc::from("/dynamic")),
+            ..praxis_core::config::ClusterHttpOptions::default()
+        },
+        ..Cluster::with_defaults("model", vec!["10.0.0.1:8080".into()])
+    };
+    let snapshot = crate::DynamicUpstreamSnapshot::new(1, [("model", dynamic_cluster)]).unwrap();
+    let dynamic = dynamic_lb("");
+    let req = crate::test_utils::make_request(http::Method::GET, "/");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.cluster = Some(Arc::from("model"));
+    ctx.extensions.insert(snapshot);
+    drop(dynamic.on_request(&mut ctx).await.unwrap());
+    assert_eq!(
+        ctx.upstream.as_ref().and_then(|upstream| upstream.base_path.as_deref()),
+        Some("/dynamic"),
+        "the dynamic selection must set its base path"
+    );
+    assert_eq!(
+        ctx.selected_application_protocol(),
+        Some("dynamic_protocol"),
+        "the dynamic selection must publish its metadata"
+    );
+
+    let static_cluster = Cluster {
+        http: praxis_core::config::ClusterHttpOptions {
+            application_protocol: Some(Arc::from("static_protocol")),
+            application_provider: Some(Arc::from("static_provider")),
+            base_path: Some(Arc::from("/static")),
+            ..praxis_core::config::ClusterHttpOptions::default()
+        },
+        ..Cluster::with_defaults("model", vec!["10.0.0.9:8080".into()])
+    };
+    let static_lb = LoadBalancerFilter::new(&[static_cluster]);
+    drop(static_lb.on_request(&mut ctx).await.unwrap());
+
+    assert_eq!(
+        ctx.upstream.as_ref().map(|upstream| upstream.address.as_ref()),
+        Some("10.0.0.1:8080"),
+        "the static preset path must not replace the dynamic endpoint"
+    );
+    assert_eq!(
+        ctx.upstream.as_ref().and_then(|upstream| upstream.base_path.as_deref()),
+        Some("/dynamic"),
+        "the static preset path must not replace the dynamic base path"
+    );
+    assert_eq!(
+        ctx.selected_application_protocol(),
+        Some("dynamic_protocol"),
+        "the static preset path must not replace dynamic application metadata"
+    );
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[test]
+fn dynamic_snapshot_lb_rejects_failure_mode_open_at_build() {
+    use praxis_core::config::{FailureMode, SkipPipelineChecks};
+
+    use crate::{FilterEntry, FilterPipeline, FilterRegistry};
+
+    let registry = FilterRegistry::with_builtins();
+    let mut entries = vec![FilterEntry {
+        branch_chains: None,
+        conditions: vec![],
+        filter_type: "load_balancer".into(),
+        config: serde_yaml::from_str("cluster_source: dynamic_snapshot\nclusters: []").unwrap(),
+        name: None,
+        response_conditions: vec![],
+        failure_mode: FailureMode::Open,
+    }];
+
+    let Err(error) = FilterPipeline::build(&mut entries, &registry) else {
+        panic!("fail-open dynamic destination config must be rejected");
+    };
+    assert!(
+        error.to_string().contains("requires failure_mode: closed"),
+        "fail-open dynamic destination config must be rejected: {error}"
+    );
+
+    let mut entries = vec![FilterEntry {
+        branch_chains: None,
+        conditions: vec![],
+        filter_type: "load_balancer".into(),
+        config: serde_yaml::from_str("cluster_source: dynamic_snapshot\nclusters: []").unwrap(),
+        name: None,
+        response_conditions: vec![],
+        failure_mode: FailureMode::Closed,
+    }];
+    let pipeline = FilterPipeline::build(&mut entries, &registry).unwrap();
+    let errors = pipeline.ordering_errors(&entries, false, &SkipPipelineChecks::default());
+    assert!(
+        errors.iter().all(|error| !error.contains("failure_mode: closed")),
+        "the closed dynamic load balancer must pass validation: {errors:?}"
+    );
+}
+
+#[cfg(feature = "dynamic-upstreams")]
+#[test]
+fn dynamic_snapshot_lb_failure_mode_open_is_a_validation_error() {
+    use praxis_core::config::{FailureMode, SkipPipelineChecks};
+
+    use crate::{FilterPipeline, any_filter::AnyFilter, pipeline::filter::PipelineFilter};
+
+    let mut pf = PipelineFilter::new(0, AnyFilter::Http(dynamic_lb("")), vec![], vec![]);
+    pf.failure_mode = FailureMode::Open;
+    let pipeline = FilterPipeline::from_filters(vec![pf]);
+
+    let errors = pipeline.ordering_errors(&[], false, &SkipPipelineChecks::default());
+
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("dynamic_snapshot") && error.contains("failure_mode: closed")),
+        "validation must reject a fail-open dynamic load balancer: {errors:?}"
+    );
+}

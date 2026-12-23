@@ -112,6 +112,12 @@ impl ClusterApplicationCatalog {
         self.map.get(cluster)
     }
 
+    /// Whether the catalog declares `cluster`, even without metadata tags.
+    #[cfg(feature = "dynamic-upstreams")]
+    pub(crate) fn contains(&self, cluster: &str) -> bool {
+        self.map.contains_key(cluster)
+    }
+
     /// Whether the catalog holds no cluster declarations.
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {

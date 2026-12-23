@@ -37,9 +37,25 @@ use self::entry::{ClusterEntry, build_cluster_entry};
 pub(crate) use self::entry::{ClusterEntry, build_cluster_entry};
 pub use self::reselector::{EndpointLease, EndpointReselector};
 #[cfg(feature = "dynamic-upstreams")]
-use crate::dynamic_upstream::{DynamicUpstreamSnapshot, seal_dynamic_endpoint};
+use crate::dynamic_upstream::{
+    DynamicUpstreamSnapshot, dynamic_destination_error, dynamic_destination_is_sealed, seal_dynamic_endpoint,
+};
 #[cfg(feature = "upstream-binding")]
 use crate::pipeline::catalog::{ClusterApplicationMetadata, ClusterMetadataDeclaration};
+
+/// Terminal dynamic destination error in dynamic builds; an ordinary error
+/// otherwise. The `dynamic` flag is always false without the feature, so the
+/// fallback only keeps the shared request path compiling.
+#[cfg(feature = "dynamic-upstreams")]
+fn terminal_dynamic_destination_error(reason: impl Into<String>) -> FilterError {
+    dynamic_destination_error(reason)
+}
+
+/// See the `dynamic-upstreams` variant.
+#[cfg(not(feature = "dynamic-upstreams"))]
+fn terminal_dynamic_destination_error(reason: impl Into<String>) -> FilterError {
+    reason.into().into()
+}
 use crate::{
     FilterError, FilterMetadata,
     actions::FilterAction,
@@ -330,7 +346,11 @@ impl LoadBalancerFilter {
     #[cfg(feature = "dynamic-upstreams")]
     fn resolve_from_dynamic_snapshot(ctx: &mut HttpFilterContext<'_>) -> Result<ResolvedCluster, FilterError> {
         let cluster_id = Self::dynamic_cluster_id(ctx)?;
-        let snapshot = ctx.pin_dynamic_upstream_snapshot()?;
+        Self::ensure_decision_cluster(ctx, &cluster_id)?;
+        Self::ensure_frozen_binding(ctx, &cluster_id)?;
+        let snapshot = ctx
+            .pin_dynamic_upstream_snapshot()
+            .map_err(|error| dynamic_destination_error(error.to_string()))?;
         Self::ensure_decision_generation(ctx, &snapshot, &cluster_id)?;
         Self::dynamic_cluster_entry(&snapshot, &cluster_id)
     }
@@ -339,8 +359,48 @@ impl LoadBalancerFilter {
     #[cfg(feature = "dynamic-upstreams")]
     fn dynamic_cluster_id(ctx: &HttpFilterContext<'_>) -> Result<Arc<str>, FilterError> {
         ctx.cluster.clone().ok_or_else(|| {
-            "load_balancer filter: no dynamic cluster ID set in context (is a router configured before this?)".into()
+            dynamic_destination_error(
+                "load_balancer filter: no dynamic cluster ID set in context (is a router configured before this?)",
+            )
         })
+    }
+
+    /// Require the exchange cluster to equal the route decision's cluster.
+    ///
+    /// A filter that mutates `ctx.cluster` after routing must not be able to
+    /// redirect the request to another dynamic cluster while the credential
+    /// stays bound to the decided one.
+    #[cfg(feature = "dynamic-upstreams")]
+    fn ensure_decision_cluster(ctx: &HttpFilterContext<'_>, cluster_id: &str) -> Result<(), FilterError> {
+        let Some(decision) = ctx.route_decision() else {
+            return Ok(());
+        };
+        if decision.cluster() != cluster_id {
+            return Err(dynamic_destination_error(format!(
+                "load_balancer filter: dynamic cluster '{cluster_id}' does not match route decision cluster '{}'",
+                decision.cluster()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Require the exchange cluster to equal any logical binding.
+    ///
+    /// A binding names the cluster the request's credential and body handling
+    /// were resolved for. A different dynamic destination is a conflicting
+    /// selection state, not a fallback.
+    #[cfg(feature = "dynamic-upstreams")]
+    fn ensure_frozen_binding(ctx: &HttpFilterContext<'_>, cluster_id: &str) -> Result<(), FilterError> {
+        let Some(bound) = ctx.bound_cluster() else {
+            return Ok(());
+        };
+        if bound != cluster_id {
+            return Err(dynamic_destination_error(format!(
+                "load_balancer filter: dynamic cluster '{cluster_id}' conflicts with bound cluster '{bound}' \
+                 in the frozen logical binding"
+            )));
+        }
+        Ok(())
     }
 
     /// Require the route decision to name the pinned snapshot generation.
@@ -354,18 +414,16 @@ impl LoadBalancerFilter {
             return Ok(());
         };
         let Some(expected) = decision.dynamic_snapshot_generation() else {
-            return Err(format!(
+            return Err(dynamic_destination_error(format!(
                 "load_balancer filter: dynamic cluster '{cluster_id}' was routed without a dynamic snapshot"
-            )
-            .into());
+            )));
         };
         if expected != snapshot.generation() {
-            return Err(format!(
+            return Err(dynamic_destination_error(format!(
                 "load_balancer filter: dynamic cluster '{cluster_id}' was routed from snapshot generation \
                  {expected}, but the request is pinned to generation {}",
                 snapshot.generation()
-            )
-            .into());
+            )));
         }
         Ok(())
     }
@@ -377,12 +435,11 @@ impl LoadBalancerFilter {
         cluster_id: &str,
     ) -> Result<ResolvedCluster, FilterError> {
         let Some(cluster) = snapshot.get(cluster_id) else {
-            return Err(format!(
+            return Err(dynamic_destination_error(format!(
                 "load_balancer filter: unknown dynamic cluster '{cluster_id}' in snapshot generation {} \
                  (no static fallback)",
                 snapshot.generation()
-            )
-            .into());
+            )));
         };
         Ok(ResolvedCluster {
             name: Arc::clone(cluster.id_arc()),
@@ -402,6 +459,14 @@ impl LoadBalancerFilter {
     /// publish, and it passes through untouched.
     fn preset_upstream(&self, ctx: &mut HttpFilterContext<'_>) -> FilterAction {
         debug!("upstream already set, skipping LB selection");
+        // A dynamic load balancer already chose and sealed this exchange's
+        // destination. A later static load balancer must not replace its
+        // base path, application metadata, or admission accounting.
+        #[cfg(feature = "dynamic-upstreams")]
+        if dynamic_destination_is_sealed(&ctx.extensions) {
+            debug!("dynamic destination already sealed, leaving it untouched");
+            return FilterAction::Continue;
+        }
         let Some((cluster, entry)) = ctx
             .cluster
             .as_deref()
@@ -579,10 +644,9 @@ impl HttpFilter for LoadBalancerFilter {
         if ctx.upstream.is_some() {
             #[cfg(feature = "dynamic-upstreams")]
             if self.cluster_source == ClusterSource::DynamicSnapshot {
-                return Err(
-                    "load_balancer filter: a preselected upstream cannot override a dynamic snapshot destination"
-                        .into(),
-                );
+                return Err(dynamic_destination_error(
+                    "load_balancer filter: a preselected upstream cannot override a dynamic snapshot destination",
+                ));
             }
             return Ok(self.preset_upstream(ctx));
         }
@@ -604,11 +668,10 @@ impl HttpFilter for LoadBalancerFilter {
         // Build a proper Upstream with the cluster's TLS and connection options.
         if let Some(pinned_addr) = ctx.pinned_endpoint_address.take() {
             if dynamic {
-                return Err(format!(
+                return Err(terminal_dynamic_destination_error(format!(
                     "load_balancer filter: dynamic cluster '{cluster_name}' does not allow session-affinity \
                      endpoint pinning"
-                )
-                .into());
+                )));
             }
             // Health state is built from the cluster's configured endpoints,
             // so an unknown index means the pinned address left the cluster
@@ -663,7 +726,15 @@ impl HttpFilter for LoadBalancerFilter {
         // with no selectable endpoint must not spend its own ceiling on
         // requests it never sends, which would wedge it closed once
         // `max_connections` failures accumulated.
-        let addr = entry.pick(ctx, health, weights.as_ref(), &[])?;
+        let addr = match entry.pick(ctx, health, weights.as_ref(), &[]) {
+            Ok(addr) => addr,
+            Err(error) if dynamic => {
+                return Err(terminal_dynamic_destination_error(format!(
+                    "load_balancer filter: dynamic cluster '{cluster_name}' has no selectable endpoint: {error}"
+                )));
+            },
+            Err(error) => return Err(error),
+        };
         debug!(cluster = %cluster_name, upstream = %addr, "upstream selected");
 
         #[cfg(feature = "dynamic-upstreams")]

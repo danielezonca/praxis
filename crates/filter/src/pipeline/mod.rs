@@ -1398,6 +1398,19 @@ fn check_unbounded_stream_buffer(
 // Failure Mode
 // -----------------------------------------------------------------------------
 
+/// Log a terminal dynamic destination failure and return it unchanged.
+#[cfg(feature = "dynamic-upstreams")]
+fn log_terminal_dynamic_error(error: FilterError, filter_name: &str, phase: &str) -> FilterError {
+    error!(
+        filter = filter_name,
+        error = %error,
+        phase,
+        failure_mode = "terminal",
+        "dynamic destination error, aborting request"
+    );
+    error
+}
+
 /// Check failure mode and either swallow or propagate a filter error.
 ///
 /// When `failure_mode` is [`FailureMode::Open`], the error is logged as a
@@ -1408,6 +1421,13 @@ pub(crate) fn check_failure_mode(
     phase: &str,
     failure_mode: FailureMode,
 ) -> Result<(), FilterError> {
+    // A dynamic destination that could not be resolved must never fall
+    // through to a later static load balancer or endpoint selector: the
+    // request may already carry a credential bound for the routed cluster.
+    #[cfg(feature = "dynamic-upstreams")]
+    if crate::dynamic_upstream::is_dynamic_destination_error(error.as_ref()) {
+        return Err(log_terminal_dynamic_error(error, filter_name, phase));
+    }
     match failure_mode {
         FailureMode::Open => {
             warn!(

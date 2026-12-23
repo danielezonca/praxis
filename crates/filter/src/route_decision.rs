@@ -315,7 +315,7 @@ impl RouteDecisionPublisher {
     /// holds it. In a pipeline that reads no binding, an inherited one is
     /// ignored, as the built-in `router` ignores it.
     #[cfg_attr(
-        not(feature = "upstream-binding"),
+        not(any(feature = "upstream-binding", feature = "dynamic-upstreams")),
         expect(clippy::unused_self, reason = "the handle holds state only when it can bind")
     )]
     #[cfg_attr(
@@ -333,7 +333,7 @@ impl RouteDecisionPublisher {
             });
         }
         #[cfg(feature = "dynamic-upstreams")]
-        let dynamic = prepare_dynamic_publication(ctx, decision.cluster())?;
+        let dynamic = self.prepare_dynamic_for_publication(ctx, decision.cluster())?;
         #[cfg(feature = "dynamic-upstreams")]
         {
             decision.dynamic_snapshot_generation = dynamic.as_ref().and_then(|publication| publication.generation);
@@ -353,6 +353,29 @@ impl RouteDecisionPublisher {
         ctx.cluster = Some(Arc::clone(&decision.cluster));
         ctx.extensions.insert(PublishedRouteDecision { decision, binds });
         Ok(())
+    }
+
+    /// Pin the dynamic snapshot for this publication, unless a static load
+    /// balancer declares the cluster.
+    ///
+    /// A static declaration is the source of that cluster's binding metadata,
+    /// so a dynamic snapshot that happens to carry the same opaque ID must not
+    /// change the decision's generation or pin the request.
+    #[cfg(feature = "dynamic-upstreams")]
+    #[cfg_attr(
+        not(feature = "upstream-binding"),
+        expect(clippy::unused_self, reason = "the static source check needs the binding catalog")
+    )]
+    fn prepare_dynamic_for_publication(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        cluster: &str,
+    ) -> Result<Option<DynamicPublication>, RouteDecisionError> {
+        #[cfg(feature = "upstream-binding")]
+        if self.catalog.get().is_some_and(|catalog| catalog.contains(cluster)) {
+            return Ok(None);
+        }
+        prepare_dynamic_publication(ctx, cluster)
     }
 
     /// Whether a publication also binds the logical upstream.
@@ -982,6 +1005,82 @@ mod tests {
         assert!(
             ctx.extensions.get::<PinnedDynamicUpstreamSnapshot>().is_none(),
             "a pin installed by the failed publication must be rolled back"
+        );
+    }
+
+    #[cfg(all(feature = "dynamic-upstreams", feature = "upstream-binding"))]
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "covers metadata and generation in one publication")]
+    fn static_catalog_metadata_wins_over_a_dynamic_snapshot() {
+        let request = make_request(Method::POST, "/");
+        let mut ctx = make_filter_context(&request);
+        ctx.extensions.insert(dynamic_snapshot_for(
+            "tenant/model",
+            Some("dynamic_protocol"),
+            Some("dynamic_provider"),
+        ));
+        let (catalog, conflicts) =
+            crate::pipeline::catalog::build_catalog([crate::pipeline::catalog::ClusterMetadataDeclaration {
+                name: Arc::from("tenant/model"),
+                metadata: crate::pipeline::catalog::ClusterApplicationMetadata::new(
+                    Some(Arc::from("static_protocol")),
+                    Some(Arc::from("static_provider")),
+                ),
+            }]);
+        assert!(conflicts.is_empty(), "one declaration cannot conflict");
+        let publisher = RouteDecisionPublisher::new();
+        publisher.enable_upstream_binding(Arc::new(catalog));
+
+        publisher.publish(&mut ctx, required("tenant/model")).unwrap();
+
+        assert_eq!(
+            ctx.bound_application_protocol(),
+            Some("static_protocol"),
+            "the static declaration must own the binding protocol"
+        );
+        assert_eq!(
+            ctx.bound_application_provider(),
+            Some("static_provider"),
+            "the static declaration must own the binding provider"
+        );
+        assert_eq!(
+            ctx.route_decision()
+                .and_then(RouteDecision::dynamic_snapshot_generation),
+            None,
+            "a statically served cluster must not be marked as a dynamic decision"
+        );
+    }
+
+    #[cfg(all(feature = "dynamic-upstreams", feature = "upstream-binding"))]
+    #[test]
+    fn untagged_static_catalog_entry_suppresses_dynamic_metadata() {
+        let request = make_request(Method::POST, "/");
+        let mut ctx = make_filter_context(&request);
+        ctx.extensions.insert(dynamic_snapshot_for(
+            "tenant/model",
+            Some("dynamic_protocol"),
+            Some("dynamic_provider"),
+        ));
+        let (catalog, conflicts) =
+            crate::pipeline::catalog::build_catalog([crate::pipeline::catalog::ClusterMetadataDeclaration {
+                name: Arc::from("tenant/model"),
+                metadata: crate::pipeline::catalog::ClusterApplicationMetadata::default(),
+            }]);
+        assert!(conflicts.is_empty(), "one declaration cannot conflict");
+        let publisher = RouteDecisionPublisher::new();
+        publisher.enable_upstream_binding(Arc::new(catalog));
+
+        publisher.publish(&mut ctx, required("tenant/model")).unwrap();
+
+        assert_eq!(
+            ctx.bound_application_protocol(),
+            None,
+            "an untagged static declaration must not inherit dynamic tags"
+        );
+        assert_eq!(
+            ctx.bound_application_provider(),
+            None,
+            "an untagged static declaration must not inherit a dynamic provider"
         );
     }
 }

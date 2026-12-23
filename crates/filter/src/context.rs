@@ -993,19 +993,26 @@ impl HttpFilterContext<'_> {
         cluster: Arc<str>,
         catalog: &ClusterApplicationCatalog,
     ) -> Result<(), BindingFrozen> {
+        // The source that serves the cluster owns its binding metadata.
+        // A static declaration wins even when a dynamic snapshot happens to
+        // contain the same opaque ID; otherwise a static route could be
+        // labeled with tags from an unrelated dynamic snapshot.
+        let static_metadata = catalog
+            .lookup(&cluster)
+            .map(|meta| (meta.protocol_arc(), meta.provider_arc()));
         #[cfg(feature = "dynamic-upstreams")]
-        let dynamic = crate::dynamic_upstream::dynamic_cluster_metadata(&self.extensions, &cluster);
-        #[cfg(feature = "dynamic-upstreams")]
-        crate::dynamic_upstream::pin_snapshot_for_dynamic_use(&mut self.extensions);
+        let dynamic = if static_metadata.is_some() {
+            None
+        } else {
+            let dynamic = crate::dynamic_upstream::dynamic_cluster_metadata(&self.extensions, &cluster);
+            if dynamic.is_some() {
+                crate::dynamic_upstream::pin_snapshot_for_dynamic_use(&mut self.extensions);
+            }
+            dynamic
+        };
         #[cfg(not(feature = "dynamic-upstreams"))]
         let dynamic = None;
-        let (protocol, provider) = dynamic
-            .or_else(|| {
-                catalog
-                    .lookup(&cluster)
-                    .map(|meta| (meta.protocol_arc(), meta.provider_arc()))
-            })
-            .unwrap_or((None, None));
+        let (protocol, provider) = static_metadata.or(dynamic).unwrap_or((None, None));
         self.publish_bound_upstream(cluster, protocol, provider)
     }
 

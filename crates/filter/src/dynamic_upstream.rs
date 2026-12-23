@@ -506,6 +506,39 @@ pub enum DynamicUpstreamError {
 }
 
 // -----------------------------------------------------------------------------
+// Terminal dynamic destination failures
+// -----------------------------------------------------------------------------
+
+/// A dynamic destination failure that must abort the request.
+///
+/// `failure_mode: open` may downgrade ordinary filter errors, but a request
+/// must never continue after the dynamic destination could not be resolved:
+/// a later static load balancer or endpoint selector could otherwise send the
+/// request, and any credential bound for the routed cluster, somewhere else.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("{reason}")]
+pub(crate) struct DynamicDestinationError {
+    /// Human-readable failure.
+    reason: String,
+}
+
+/// Build a terminal dynamic destination error.
+pub(crate) fn dynamic_destination_error(reason: impl Into<String>) -> FilterError {
+    Box::new(DynamicDestinationError { reason: reason.into() })
+}
+
+/// Whether `error` must bypass `failure_mode: open`.
+pub(crate) fn is_dynamic_destination_error(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    error.is::<DynamicDestinationError>()
+}
+
+/// Whether a dynamic load balancer has already sealed this exchange's
+/// destination.
+pub(crate) fn dynamic_destination_is_sealed(extensions: &RequestExtensions) -> bool {
+    extensions.get::<DynamicUpstreamSeal>().is_some()
+}
+
+// -----------------------------------------------------------------------------
 // Request pinning
 // -----------------------------------------------------------------------------
 
@@ -643,12 +676,11 @@ pub(crate) fn seal_dynamic_endpoint(
 /// Reject an endpoint override after dynamic selection sealed the destination.
 pub(crate) fn ensure_endpoint_not_sealed(extensions: &RequestExtensions) -> Result<(), FilterError> {
     if let Some(seal) = extensions.get::<DynamicUpstreamSeal>() {
-        return Err(format!(
+        return Err(dynamic_destination_error(format!(
             "endpoint selection is sealed to dynamic cluster '{}' generation {} endpoint '{}'; \
              a later endpoint selector cannot override it",
             seal.cluster, seal.generation, seal.endpoint
-        )
-        .into());
+        )));
     }
     Ok(())
 }

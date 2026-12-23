@@ -139,11 +139,12 @@ impl FilterPipeline {
     }
 
     /// Compile route ownership once before a resolved pipeline can serve traffic.
-    #[cfg_attr(
-        not(feature = "managed-websocket"),
-        expect(clippy::unnecessary_wraps, reason = "reservation validation is feature-gated")
-    )]
     pub(crate) fn try_from_filters(filters: Vec<PipelineFilter>) -> Result<Self, FilterError> {
+        let mut dynamic_errors = Vec::new();
+        super::checks::check_dynamic_upstream_failure_modes(&filters, &mut dynamic_errors);
+        if !dynamic_errors.is_empty() {
+            return Err(dynamic_errors.join("; ").into());
+        }
         #[cfg(feature = "managed-websocket")]
         let routes = super::websocket::Routes::compile(&filters)?;
         let pipeline = Self::from_filters(filters);
@@ -357,6 +358,7 @@ impl FilterPipeline {
             super::checks::check_conditional_security(&names, &self.filters, &mut errors);
         }
         super::checks::check_open_security_filters(&names, &self.filters, allow_open_security, &mut errors);
+        super::checks::check_dynamic_upstream_failure_modes(&self.filters, &mut errors);
         if !skip.duplicate_routers {
             super::checks::check_duplicate_routers(&names, &mut errors);
         }

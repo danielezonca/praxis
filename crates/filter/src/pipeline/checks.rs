@@ -76,6 +76,34 @@ use crate::{
 // Constants
 // -----------------------------------------------------------------------------
 
+/// Reject a dynamic-snapshot load balancer configured with
+/// `failure_mode: open`.
+///
+/// Dynamic destination failures are terminal, so fail-open would promise a
+/// fallback the runtime deliberately does not provide. Rejecting the
+/// configuration keeps the operator-visible contract honest.
+pub(super) fn check_dynamic_upstream_failure_modes(filters: &[PipelineFilter], errors: &mut Vec<String>) {
+    #[cfg(feature = "dynamic-upstreams")]
+    {
+        for pf in filters {
+            if pf.filter.uses_dynamic_upstream_snapshot() && pf.failure_mode == FailureMode::Open {
+                errors.push(format!(
+                    "filter '{}': cluster_source 'dynamic_snapshot' requires failure_mode: closed; \
+                     dynamic destination failures are terminal",
+                    pf.filter.name()
+                ));
+            }
+            for branch in &pf.branches {
+                check_dynamic_upstream_failure_modes(&branch.filters, errors);
+            }
+        }
+    }
+    #[cfg(not(feature = "dynamic-upstreams"))]
+    {
+        let _ = (filters, errors);
+    }
+}
+
 /// Whether a filter selects its cluster from the logical binding; never
 /// without the `upstream-binding` feature.
 #[cfg(feature = "upstream-binding")]
