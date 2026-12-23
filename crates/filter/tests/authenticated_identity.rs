@@ -23,23 +23,23 @@ fn downstream_filters_can_publish_an_authenticated_identity() {
 
     let mut extensions = RequestExtensions::new();
     extensions.insert(identity);
-    let identity = extensions
+    let stored = extensions
         .get::<AuthenticatedIdentity>()
         .expect("published identity should be retrievable");
 
-    assert_eq!(identity.subject_id(), "alice", "subject should read back");
+    assert_eq!(stored.subject_id(), "alice", "subject should read back");
     assert_eq!(
-        identity.roles().iter().map(String::as_str).collect::<Vec<_>>(),
+        stored.roles().iter().map(String::as_str).collect::<Vec<_>>(),
         ["admin", "writer"],
         "roles should be preserved",
     );
     assert_eq!(
-        identity.teams().iter().map(String::as_str).collect::<Vec<_>>(),
+        stored.teams().iter().map(String::as_str).collect::<Vec<_>>(),
         ["platform"],
         "teams should be preserved",
     );
     assert_eq!(
-        identity.custom_claims().get("region").map(String::as_str),
+        stored.custom_claims().get("region").map(String::as_str),
         Some("us-east"),
         "custom claims should be preserved",
     );
